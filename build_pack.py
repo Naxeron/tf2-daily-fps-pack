@@ -149,19 +149,31 @@ def _decode_rgb565(c: int) -> tuple[int, int, int]:
     return (((c >> 11) & 31) * 255 // 31, ((c >> 5) & 63) * 255 // 63, (c & 31) * 255 // 31)
 
 
-def vtf_is_flattenable_opaque(raw: bytes, *, allow_alpha_mask: bool = False) -> bool:
-    """True if VTF is a normal 2D non-normal-map, non-cubemap texture safe to flatten."""
+def vtf_is_flattenable_opaque(
+    raw: bytes, *, allow_alpha_mask: bool = False, allow_normal_flag: bool = False
+) -> bool:
+    """True if VTF is a normal 2D non-cubemap texture safe to flatten."""
     if len(raw) < 64 or raw[:4] != b"VTF\0":
         return False
     _vmaj, _vmin, _hsz, _w, _h, flags, frames = struct.unpack_from("<IIIHHIH", raw, 4)
     if frames > 1:
         return False  # keep animated textures (e.g. screens/scrolls) untouched
-    disallowed = TEXTUREFLAGS_NORMAL | TEXTUREFLAGS_ENVMAP | TEXTUREFLAGS_RENDERTARGET | TEXTUREFLAGS_DEPTHRENDERTARGET
+    disallowed = TEXTUREFLAGS_ENVMAP | TEXTUREFLAGS_RENDERTARGET | TEXTUREFLAGS_DEPTHRENDERTARGET
+    if not allow_normal_flag:
+        disallowed |= TEXTUREFLAGS_NORMAL
     if not allow_alpha_mask:
         disallowed |= TEXTUREFLAGS_ONEBITALPHA | TEXTUREFLAGS_EIGHTBITALPHA
     if flags & disallowed:
         return False
     return True
+
+
+def vtf_has_alpha_flags(raw: bytes) -> bool:
+    """True if VTF header advertises ONEBITALPHA or EIGHTBITALPHA."""
+    if len(raw) < 64 or raw[:4] != b"VTF\0":
+        return True
+    flags = struct.unpack_from("<I", raw, 20)[0]
+    return bool(flags & (TEXTUREFLAGS_ONEBITALPHA | TEXTUREFLAGS_EIGHTBITALPHA))
 
 
 def _encode_rgb565(r: int, g: int, b: int) -> int:
@@ -288,9 +300,58 @@ def make_flat_1x1_vtf(r: int, g: int, b: int, refl: tuple[float, float, float]) 
     return fixed + resdir + lowres + highres
 
 
+TEXTUREFLAGS_POINTSAMPLE = 0x00000001
 TEXTUREFLAGS_CLAMPS = 0x00000004
 TEXTUREFLAGS_CLAMPT = 0x00000008
+TEXTUREFLAGS_NOMIP = 0x00000100
 TEXTUREFLAGS_NOLOD = 0x00000200
+
+
+def make_flat_1x1_bgra_vtf(
+    r: int,
+    g: int,
+    b: int,
+    alpha: int,
+    refl: tuple[float, float, float],
+    thumb_rgb: tuple[int, int, int] | None = None,
+    flags: int = (
+        TEXTUREFLAGS_POINTSAMPLE
+        | TEXTUREFLAGS_CLAMPS
+        | TEXTUREFLAGS_CLAMPT
+        | TEXTUREFLAGS_NOMIP
+        | TEXTUREFLAGS_NOLOD
+        | TEXTUREFLAGS_EIGHTBITALPHA
+    ),
+) -> bytes:
+    """Encode a 196-byte exact Valve VTF v7.4 4x4 BGRA8888 texture (3 mips, low-res thumb, CRC).
+
+    Used for stock RGBS compressed HDR skybox textures ($hdrcompressedTexture, sky_hdr_dx9.cpp:226-235).
+    """
+    tr, tg, tb = thumb_rgb if thumb_rgb is not None else (r, g, b)
+    c565 = _encode_rgb565(tr, tg, tb)
+    lowres = struct.pack("<HHI", c565, c565, 0)  # 4x4 DXT1 low-res thumbnail (8 bytes)
+    px = bytes((b, g, r, alpha))
+    # 3 mips smallest-first: 1x1 (4B) + 2x2 (16B) + 4x4 (64B) = 84 bytes
+    highres = px * (1 + 4 + 16)
+    crc = zlib.crc32(lowres + highres) & 0xFFFFFFFF
+
+    fixed = struct.pack(
+        "<4sIIIHHIHH4x3f4xfiBiBBH3xI8x",
+        b"VTF\0", 7, 4, 104,
+        4, 4, flags,
+        1, 0,
+        refl[0], refl[1], refl[2],
+        1.0, 12, 3, 13, 4, 4, 1,
+        3,
+    )
+    resdir = struct.pack(
+        "<4sI4sI4sI",
+        b"\x01\x00\x00\x00", 104,
+        b"\x30\x00\x00\x00", 112,
+        b"CRC\x02", crc,
+    )
+    assert len(fixed) == 80 and len(resdir) == 24
+    return fixed + resdir + lowres + highres
 
 
 def make_flat_1x1_dxt5_vtf(
@@ -328,14 +389,65 @@ def make_flat_1x1_dxt5_vtf(
     return fixed + resdir + lowres + highres
 
 
+def _seg_intersects_box(
+    x0: float, y0: float, x1: float, y1: float, bx0: float, by0: float, bx1: float, by1: float
+) -> bool:
+    """Liang-Barsky segment-AABB intersection test."""
+    dx, dy = x1 - x0, y1 - y0
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, x0 - bx0), (dx, bx1 - x0), (-dy, y0 - by0), (dy, by1 - y0)):
+        if p == 0.0:
+            if q < 0.0:
+                return False
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return False
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return False
+                if r < t1:
+                    t1 = r
+    return t0 <= t1
+
+
+def _tri_intersects_box(
+    x0: float, y0: float, x1: float, y1: float, x2: float, y2: float,
+    bx0: float, by0: float, bx1: float, by1: float,
+) -> bool:
+    """Exact triangle-AABB intersection test for conservative UV texel rasterization."""
+    if (bx0 <= x0 <= bx1 and by0 <= y0 <= by1) or (bx0 <= x1 <= bx1 and by0 <= y1 <= by1) or (bx0 <= x2 <= bx1 and by0 <= y2 <= by1):
+        return True
+    for cx, cy in ((bx0, by0), (bx1, by0), (bx0, by1), (bx1, by1)):
+        w0 = (x1 - cx) * (y2 - cy) - (x2 - cx) * (y1 - cy)
+        w1 = (x2 - cx) * (y0 - cy) - (x0 - cx) * (y2 - cy)
+        w2 = (x0 - cx) * (y1 - cy) - (x1 - cx) * (y0 - cy)
+        if (w0 >= 0.0 and w1 >= 0.0 and w2 >= 0.0) or (w0 <= 0.0 and w1 <= 0.0 and w2 <= 0.0):
+            return True
+    return (
+        _seg_intersects_box(x0, y0, x1, y1, bx0, by0, bx1, by1)
+        or _seg_intersects_box(x1, y1, x2, y2, bx0, by0, bx1, by1)
+        or _seg_intersects_box(x2, y2, x0, y0, bx0, by0, bx1, by1)
+    )
+
+
 def build_bodypart_uv_mask(
     misc: VpkReader,
     cls: str,
     head_bodyparts: set[str],
-    size: int = 128,
-) -> list[list[float]]:
-    """Compute an exact triangle-rasterized [size][size] mask (1.0=head/hat triangles on mat 0, 0.0=body/gear)
-    from <cls>.mdl + .vvd + .dx90.vtx, with 2-px gutter padding strictly into uncovered UV background (zero bleed!)."""
+    width: int = 512,
+    height: int = 256,
+) -> tuple[list[list[int]], list[list[int]]]:
+    """Compute conservative body-priority [height][width] masks (head_mask, body_grid) across ALL LODs
+    (0..6) and ALL submodels from <cls>.mdl + .vvd + .dx90.vtx.
+
+    All 5 two-tone TF2 classes use 2:1 (2048x1024 / 1024x512) UV sheets and render at LOD 2..6 under
+    `r_rootlod 2; r_lod -1`. Rasterizing every LOD & submodel conservatively and letting body triangles
+    strictly beat head triangles (paired with POINTSAMPLE + NOMIP) guarantees zero head-colored specks
+    on bodies at every distance and LOD (including Engineer's LOD 3..6 thigh triangle)."""
     mdl = misc.read(f"models/player/{cls}.mdl")
     vvd = misc.read(f"models/player/{cls}.vvd")
     vtx = misc.read(f"models/player/{cls}.dx90.vtx")
@@ -351,113 +463,139 @@ def build_bodypart_uv_mask(
     else:
         verts = vvd[vert_start:]
 
-    head_grid = [[0] * size for _ in range(size)]
-    body_grid = [[0] * size for _ in range(size)]
+    head_grid = [[0] * width for _ in range(height)]
+    body_grid = [[0] * width for _ in range(height)]
 
-    def _raster_tri(grid: list[list[int]], u0: float, v0: float, u1: float, v1: float, u2: float, v2: float) -> None:
-        x0, y0 = (u0 % 1.0) * size, (v0 % 1.0) * size
-        x1, y1 = (u1 % 1.0) * size, (v1 % 1.0) * size
-        x2, y2 = (u2 % 1.0) * size, (v2 % 1.0) * size
-        for px, py in ((int(x0), int(y0)), (int(x1), int(y1)), (int(x2), int(y2))):
-            grid[min(size - 1, max(0, py))][min(size - 1, max(0, px))] = 1
-        minx = max(0, int(min(x0, x1, x2)))
-        maxx = min(size - 1, int(max(x0, x1, x2)))
-        miny = max(0, int(min(y0, y1, y2)))
-        maxy = min(size - 1, int(max(y0, y1, y2)))
-        area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
-        if abs(area) < 1e-9:
-            return
+    def _norm_uv(u: float) -> float:
+        return u if 0.0 <= u <= 1.0 else (u % 1.0)
+
+    def _raster_tri_conservative(
+        grid: list[list[int]], u0: float, v0: float, u1: float, v1: float, u2: float, v2: float, pad: float = 0.05
+    ) -> None:
+        x0, y0 = _norm_uv(u0) * width, _norm_uv(v0) * height
+        x1, y1 = _norm_uv(u1) * width, _norm_uv(v1) * height
+        x2, y2 = _norm_uv(u2) * width, _norm_uv(v2) * height
+        minx = max(0, int(min(x0, x1, x2) - pad))
+        maxx = min(width - 1, int(max(x0, x1, x2) + pad))
+        miny = max(0, int(min(y0, y1, y2) - pad))
+        maxy = min(height - 1, int(max(y0, y1, y2) + pad))
         for py in range(miny, maxy + 1):
-            cy = py + 0.5
+            row = grid[py]
+            by0, by1 = py - pad, py + 1.0 + pad
             for px in range(minx, maxx + 1):
-                cx = px + 0.5
-                w0 = (x1 - cx) * (y2 - cy) - (x2 - cx) * (y1 - cy)
-                w1 = (x2 - cx) * (y0 - cy) - (x0 - cx) * (y2 - cy)
-                w2 = (x0 - cx) * (y1 - cy) - (x1 - cx) * (y0 - cy)
-                if (w0 >= 0.0 and w1 >= 0.0 and w2 >= 0.0) or (w0 <= 0.0 and w1 <= 0.0 and w2 <= 0.0):
-                    grid[py][px] = 1
+                if row[px]:
+                    continue
+                if _tri_intersects_box(x0, y0, x1, y1, x2, y2, px - pad, by0, px + 1.0 + pad, by1):
+                    row[px] = 1
 
     _vtx_nbp, vtx_bpoff = struct.unpack_from("<ii", vtx, 28)
     numbp, bpidx = struct.unpack_from("<2i", mdl, 232)
     for bi in range(numbp):
         boff = bpidx + bi * 16
-        szname, _numm, _base, modelidx = struct.unpack_from("<4i", mdl, boff)
+        szname, numm, _base, modelidx = struct.unpack_from("<4i", mdl, boff)
         bname = mdl[boff + szname : mdl.find(b"\x00", boff + szname)].decode("latin1").lower()
-        moff = boff + modelidx
-        nummeshes, meshidx, _numverts, vertidx = struct.unpack_from("<4i", mdl, moff + 72)
-        model_vbase = vertidx // 48
-
-        vboff = vtx_bpoff + bi * 8
-        _vnumm, vmoff_rel = struct.unpack_from("<ii", vtx, vboff)
-        vmoff = vboff + vmoff_rel
-        _vnumlods, vlod_rel = struct.unpack_from("<ii", vtx, vmoff)
-        vlod = vmoff + vlod_rel  # LOD 0 exact UV silhouette
-        vnummeshes, vmesh_rel = struct.unpack_from("<ii", vtx, vlod)
         tgt = head_grid if bname in head_bodyparts else body_grid
 
-        for mi in range(min(nummeshes, vnummeshes)):
-            mdl_m = moff + meshidx + mi * 116
-            mat, _model_m, _m_nverts, mesh_voff = struct.unpack_from("<4i", mdl, mdl_m)
-            if mat != 0:
-                continue  # only UV-map meshes using material 0 (body texture)
-            vmesh = vlod + vmesh_rel + mi * 9
-            numsg, sgoff_rel = struct.unpack_from("<ii", vtx, vmesh)
-            for sgi in range(numsg):
-                sg = vmesh + sgoff_rel + sgi * 25
-                _nv, voff_sg, _ni, ioff_sg, nstrips, strip_rel = struct.unpack_from("<6i", vtx, sg)
-                for si in range(nstrips):
-                    st = sg + strip_rel + si * 27
-                    snidx, sioff, _snv, _svo, _snb, sflags = struct.unpack_from("<4iHB", vtx, st)
+        vboff = vtx_bpoff + bi * 8
+        vnumm, vmoff_rel = struct.unpack_from("<ii", vtx, vboff)
+        for smi in range(min(numm, vnumm)):
+            moff = boff + modelidx + smi * 148
+            nummeshes, meshidx, _numverts, vertidx = struct.unpack_from("<4i", mdl, moff + 72)
+            if nummeshes <= 0:
+                continue
+            model_vbase = vertidx // 48
 
-                    def _uv(k_idx: int) -> tuple[float, float]:
-                        vidx = struct.unpack_from("<H", vtx, sg + ioff_sg + (sioff + k_idx) * 2)[0]
-                        orig_vid = struct.unpack_from("<H", vtx, sg + voff_sg + vidx * 9 + 4)[0]
-                        gv = model_vbase + mesh_voff + orig_vid
-                        return struct.unpack_from("<2f", verts, gv * 48 + 40)
+            vmoff = vboff + vmoff_rel + smi * 8
+            vnumlods, vlod_rel = struct.unpack_from("<ii", vtx, vmoff)
+            for lod_i in range(vnumlods):
+                vlod = vmoff + vlod_rel + lod_i * 12
+                vnummeshes, vmesh_rel = struct.unpack_from("<ii", vtx, vlod)
+                for mi in range(min(nummeshes, vnummeshes)):
+                    mdl_m = moff + meshidx + mi * 116
+                    mat, _model_m, _m_nverts, mesh_voff = struct.unpack_from("<4i", mdl, mdl_m)
+                    if mat != 0:
+                        continue  # only UV-map meshes using material 0 (body texture)
+                    vmesh = vlod + vmesh_rel + mi * 9
+                    numsg, sgoff_rel = struct.unpack_from("<ii", vtx, vmesh)
+                    for sgi in range(numsg):
+                        sg = vmesh + sgoff_rel + sgi * 25
+                        _nv, voff_sg, _ni, ioff_sg, nstrips, strip_rel = struct.unpack_from("<6i", vtx, sg)
+                        for si in range(nstrips):
+                            st = sg + strip_rel + si * 27
+                            snidx, sioff, _snv, _svo, _snb, sflags = struct.unpack_from("<4iHB", vtx, st)
 
-                    if sflags & 0x02:  # STRIP_IS_TRISTRIP
-                        for k in range(snidx - 2):
-                            u0, v0 = _uv(k)
-                            u1, v1 = _uv(k + 1)
-                            u2, v2 = _uv(k + 2)
-                            _raster_tri(tgt, u0, v0, u1, v1, u2, v2)
-                    else:  # STRIP_IS_TRILIST
-                        for k in range(0, snidx - 2, 3):
-                            u0, v0 = _uv(k)
-                            u1, v1 = _uv(k + 1)
-                            u2, v2 = _uv(k + 2)
-                            _raster_tri(tgt, u0, v0, u1, v1, u2, v2)
+                            def _uv(k_idx: int) -> tuple[float, float]:
+                                vidx = struct.unpack_from("<H", vtx, sg + ioff_sg + (sioff + k_idx) * 2)[0]
+                                orig_vid = struct.unpack_from("<H", vtx, sg + voff_sg + vidx * 9 + 4)[0]
+                                gv = model_vbase + mesh_voff + orig_vid
+                                return struct.unpack_from("<2f", verts, gv * 48 + 40)
 
-    # Dilate head island by 2px strictly into uncovered UV background (never touches body_grid!)
+                            if sflags & 0x02:  # STRIP_IS_TRISTRIP
+                                for k in range(snidx - 2):
+                                    u0, v0 = _uv(k)
+                                    u1, v1 = _uv(k + 1)
+                                    u2, v2 = _uv(k + 2)
+                                    _raster_tri_conservative(tgt, u0, v0, u1, v1, u2, v2)
+                            else:  # STRIP_IS_TRILIST
+                                for k in range(0, snidx - 2, 3):
+                                    u0, v0 = _uv(k)
+                                    u1, v1 = _uv(k + 1)
+                                    u2, v2 = _uv(k + 2)
+                                    _raster_tri_conservative(tgt, u0, v0, u1, v1, u2, v2)
+
+    # Dilate head island by 1px strictly into uncovered UV background pixels that are NOT adjacent to body_grid
+    body_guard = [[0] * width for _ in range(height)]
+    for y in range(height):
+        for x in range(width):
+            if body_grid[y][x]:
+                for dy in (-1, 0, 1):
+                    ny = y + dy
+                    if 0 <= ny < height:
+                        row = body_guard[ny]
+                        for dx in (-1, 0, 1):
+                            nx = x + dx
+                            if 0 <= nx < width:
+                                row[nx] = 1
+
     padded = [row[:] for row in head_grid]
-    for _ in range(2):
-        nxt = [row[:] for row in padded]
-        for y in range(size):
-            for x in range(size):
-                if padded[y][x] or body_grid[y][x]:
-                    continue
-                if (
-                    (x > 0 and padded[y][x - 1])
-                    or (x + 1 < size and padded[y][x + 1])
-                    or (y > 0 and padded[y - 1][x])
-                    or (y + 1 < size and padded[y + 1][x])
-                ):
-                    nxt[y][x] = 1
-        padded = nxt
+    for y in range(height):
+        for x in range(width):
+            if head_grid[y][x] or body_guard[y][x]:
+                continue
+            if (
+                (x > 0 and head_grid[y][x - 1])
+                or (x + 1 < width and head_grid[y][x + 1])
+                or (y > 0 and head_grid[y - 1][x])
+                or (y + 1 < height and head_grid[y + 1][x])
+            ):
+                padded[y][x] = 1
 
-    return [[1.0 if cell else 0.0 for cell in row] for row in padded]
+    # Strict Body-Always-Wins: never allow any texel touched by a body triangle (any LOD/submodel) to be head-colored
+    head_mask = [[1 if (padded[y][x] and not body_grid[y][x]) else 0 for x in range(width)] for y in range(height)]
+    return head_mask, body_grid
 
 
 def make_two_tone_dxt5_vtf(
-    mask: list[list[float]],
+    head_mask: list[list[int]],
+    body_grid: list[list[int]],
     color_body: tuple[int, int, int],
     color_head: tuple[int, int, int],
     alpha: int = 204,
-    flags: int = TEXTUREFLAGS_CLAMPS | TEXTUREFLAGS_CLAMPT | TEXTUREFLAGS_NOLOD | TEXTUREFLAGS_EIGHTBITALPHA,
+    flags: int = (
+        TEXTUREFLAGS_POINTSAMPLE
+        | TEXTUREFLAGS_CLAMPS
+        | TEXTUREFLAGS_CLAMPT
+        | TEXTUREFLAGS_NOMIP
+        | TEXTUREFLAGS_NOLOD
+        | TEXTUREFLAGS_EIGHTBITALPHA
+    ),
 ) -> bytes:
-    """Encode a square power-of-2 two-tone DXT5 VTF v7.4 with uniform alpha & full mipmaps (smallest mip first)."""
-    size = len(mask)
-    assert size >= 4 and (size & (size - 1)) == 0
+    """Encode a rectangular power-of-2 two-tone DXT5 VTF v7.4 with uniform alpha, POINTSAMPLE + NOMIP + NOLOD,
+    and Valve-compliant smallest-first body-guarded mip chain (zero bilinear or mipmap head->body bleed)."""
+    height = len(head_mask)
+    width = len(head_mask[0])
+    assert width >= 4 and (width & (width - 1)) == 0
+    assert height >= 4 and (height & (height - 1)) == 0
 
     c_body = _encode_rgb565(*color_body)
     c_head = _encode_rgb565(*color_head)
@@ -471,54 +609,53 @@ def make_two_tone_dxt5_vtf(
 
     dxt5_alpha = struct.pack("<BB6s", alpha, alpha, b"\x00" * 6)
 
-    def _encode_mip(grid: list[list[float]], *, dxt5: bool) -> bytes:
-        n = len(grid)
+    def _encode_mip(grid: list[list[int]], *, dxt5: bool) -> bytes:
+        gh = len(grid)
+        gw = len(grid[0])
         out = bytearray()
-        bw = max(1, n // 4)
-        bh = max(1, n // 4)
+        bw = max(1, gw // 4)
+        bh = max(1, gh // 4)
+        idx_body = 0 if not flip else (0 if c0 == c1 else 1)
+        idx_head = 0 if c0 == c1 else (1 if not flip else 0)
         for by in range(bh):
             for bx in range(bw):
                 bits = 0
                 for ly in range(4):
-                    py = min(n - 1, by * 4 + ly)
+                    py = min(gh - 1, by * 4 + ly)
+                    row = grid[py]
                     for lx in range(4):
-                        px = min(n - 1, bx * 4 + lx)
-                        t = grid[py][px]
-                        if flip:
-                            t = 1.0 - t
-                        # 4-color weights: 0=0.0(c0), 2=1/3, 3=2/3, 1=1.0(c1)
-                        if c0 == c1:
-                            idx = 0
-                        elif t < 1.0 / 6.0:
-                            idx = 0
-                        elif t < 0.5:
-                            idx = 2
-                        elif t < 5.0 / 6.0:
-                            idx = 3
-                        else:
-                            idx = 1
-                        bits |= idx << (2 * (ly * 4 + lx))
+                        px = min(gw - 1, bx * 4 + lx)
+                        bits |= (idx_head if row[px] else idx_body) << (2 * (ly * 4 + lx))
                 if dxt5:
                     out.extend(dxt5_alpha)
                 out.extend(struct.pack("<HHI", c0, c1, bits))
         return bytes(out)
 
-    # Build mip pyramid from full size down to 1x1
-    mips_grids: list[list[list[float]]] = [mask]
-    cur = mask
-    while len(cur) > 1:
-        half = len(cur) // 2
-        nxt = [
-            [
-                0.25 * (cur[2 * y][2 * x] + cur[2 * y][2 * x + 1] + cur[2 * y + 1][2 * x] + cur[2 * y + 1][2 * x + 1])
-                for x in range(half)
-            ]
-            for y in range(half)
-        ]
-        mips_grids.append(nxt)
-        cur = nxt
+    # Build full Valve-compliant mip chain down to 1x1 (vtf.cpp:408,1094 & imageformat.cpp:253)
+    # with strict body-priority downsampling (even legacy lower mips never bleed head onto body).
+    mips_grids: list[list[list[int]]] = [head_mask]
+    cur_h = head_mask
+    cur_b = body_grid
+    cw, ch = width, height
+    while cw > 1 or ch > 1:
+        nw = max(1, cw // 2)
+        nh = max(1, ch // 2)
+        nxt_b = [[0] * nw for _ in range(nh)]
+        nxt_h = [[0] * nw for _ in range(nh)]
+        for y in range(nh):
+            y0 = min(ch - 1, 2 * y)
+            y1 = min(ch - 1, 2 * y + 1)
+            for x in range(nw):
+                x0 = min(cw - 1, 2 * x)
+                x1 = min(cw - 1, 2 * x + 1)
+                if cur_b[y0][x0] or cur_b[y0][x1] or cur_b[y1][x0] or cur_b[y1][x1]:
+                    nxt_b[y][x] = 1
+                elif cur_h[y0][x0] or cur_h[y0][x1] or cur_h[y1][x0] or cur_h[y1][x1]:
+                    nxt_h[y][x] = 1
+        mips_grids.append(nxt_h)
+        cur_h, cur_b, cw, ch = nxt_h, nxt_b, nw, nh
 
-    # VTF stores smallest mip first (1x1 -> ... -> size x size); lowres thumb stays 4x4 DXT1 (8B)
+    # VTF stores smallest mip first (1x1 -> ... -> width x height); lowres thumb stays 4x4 DXT1 (8B)
     highres = b"".join(_encode_mip(g, dxt5=True) for g in reversed(mips_grids))
     lowres = _encode_mip(mips_grids[-3], dxt5=False)
     crc = zlib.crc32(lowres + highres) & 0xFFFFFFFF
@@ -530,7 +667,7 @@ def make_two_tone_dxt5_vtf(
     fixed = struct.pack(
         "<4sIIIHHIHH4x3f4xfiBiBBH3xI8x",
         b"VTF\0", 7, 4, 104,
-        size, size, flags,
+        width, height, flags,
         1, 0,
         refl[0], refl[1], refl[2],
         1.0, 15, len(mips_grids), 13, 4, 4, 1,
@@ -1477,6 +1614,27 @@ def patch_player_weapon_mdl(
     )
 
 
+def prepend_mdl_material_dir(raw: bytes, extra_dir: str) -> bytes:
+    """Append a new material search directory at index 0 of studiohdr_t::cdtextures without moving any existing data.
+
+    Used for projectile MDLs that share a weapon's material directory (e.g., Air Strike's w_rocket_airstrike.mdl)
+    or omit their own directory (w_drg_ball.mdl): vanilla installs fall straight through to the original dir,
+    while optional Package 6 brightskins can override the projectile cleanly without affecting the held weapon.
+    """
+    buf = bytearray(raw)
+    numtexdir, texdiridx = struct.unpack_from("<2i", buf, 212)
+    orig_offsets = list(struct.unpack_from(f"<{numtexdir}i", buf, texdiridx))
+    buf.extend(b"\x00" * ((-len(buf)) & 3))
+    new_str_off = len(buf)
+    buf.extend(extra_dir.encode("ascii") + b"\x00")
+    buf.extend(b"\x00" * ((-len(buf)) & 3))
+    new_table_off = len(buf)
+    buf.extend(struct.pack(f"<{numtexdir + 1}i", new_str_off, *orig_offsets))
+    struct.pack_into("<i", buf, 76, len(buf))
+    struct.pack_into("<2i", buf, 212, numtexdir + 1, new_table_off)
+    return bytes(buf)
+
+
 def _strip_proxies_block(text: str) -> tuple[str, bool]:
     out: list[str] = []
     i = 0
@@ -1808,7 +1966,12 @@ NON_WORLD_MATERIAL_ROOTS = {
     "models", "vgui", "hud", "backpack", "console", "effects", "particles", "particle",
     "sprites", "skybox", "patterns", "tools", "editor", "debug", "dev", "correction",
     "hlmv", "replay", "temp", "voice", "decals", "overlays", "signs", "overviews", "logo",
-    "glass", "cubemaps", "detail", "maps", "lights", "cable",
+    "glass", "cubemaps", "detail", "maps", "cable",
+}
+
+STOCK_EXTRA_WORLD_MODEL_DIRS = {
+    "hybridphysx", "soldier_statue", "lilchewchew", "thundermountain_fx",
+    "custom", "pl_hoodoo", "ol",
 }
 
 
@@ -1822,6 +1985,10 @@ def build_all(
 ) -> None:
     misc = VpkReader(tf_dir / "tf2_misc_dir.vpk")
     tex = VpkReader(tf_dir / "tf2_textures_dir.vpk")
+    hl2_misc_p = tf_dir.parent / "hl2" / "hl2_misc_dir.vpk"
+    hl2_tex_p = tf_dir.parent / "hl2" / "hl2_textures_dir.vpk"
+    hl2_misc = VpkReader(hl2_misc_p) if hl2_misc_p.is_file() else None
+    hl2_tex = VpkReader(hl2_tex_p) if hl2_tex_p.is_file() else None
     try:
         all_names = misc.names()
         all_tex = tex.names()
@@ -1850,7 +2017,8 @@ def build_all(
                     p1_kept_shoes += 1
                 continue
             is_cosmetic = name.startswith(cosmetic_prefixes) and "/items/" in name
-            is_festivizer = "festivizer" in name and name.endswith(".mdl")
+            # Never null *_festivizer_projectile.mdl (those are the actual thrown Jarate/Milk/Gas/Guillotine projectiles!)
+            is_festivizer = "festivizer" in name and "projectile" not in name and name.endswith(".mdl")
             # Exclude models/bots/gibs/ so casual-pre-loader QuickPrecache ("bots" keyword / Wine studiomdl) is never triggered.
             is_gib = "/gibs/" in name and name.startswith(("models/player/", "models/buildables/"))
             is_ui = name in extra_ui_mdls
@@ -1909,7 +2077,7 @@ def build_all(
             is_base_merc = name.startswith("models/player/") and name.count("/") == 2 and not name.endswith("_animations.mdl")
             is_weapon = (
                 name.startswith(("models/weapons/", "models/workshop/weapons/", "models/workshop_partner/weapons/"))
-                and "festivizer" not in name
+                and ("festivizer" not in name or "projectile" in name)
             )
             is_buildable = name.startswith("models/buildables/") and "/gibs/" not in name
             is_kept_wearable = name in preserved_mdls
@@ -1935,6 +2103,12 @@ def build_all(
                 unlink_finger_bones=name.endswith("/ai_legs.mdl"),
                 allow_static_prop_1bone=is_w_model,
             )
+            # Prepend dedicated override dirs on projectile MDLs that share a launcher texture or omit their own dir
+            # (falls back to 100% vanilla without Package 6; lets Package 6 skin Air Strike rockets & energy balls cleanly!)
+            if name == "models/weapons/w_models/w_rocket_airstrike/w_rocket_airstrike.mdl":
+                patched = prepend_mdl_material_dir(patched, "models\\weapons\\w_rocket_airstrike\\")
+            elif name == "models/weapons/w_models/w_drg_ball.mdl":
+                patched = prepend_mdl_material_dir(patched, "models\\weapons\\w_drg_ball\\")
             if patched is not orig:
                 dst = p2 / name
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -2238,6 +2412,10 @@ def build_all(
         # so solid walls/props with commented-out flags or "water" in their filename still flatten cleanly,
         # while keeping fences, grates, glass, signs, and overlays 100% legit & non-cheat!
         trans_flag_re = re.compile(r'(?i)"?\$(translucent|alphatest|decal|additive)"?\s+"?([^"\s\}]+)"?')
+        bump_ref_re = re.compile(r'(?i)"?\$(?:bumpmap|bumpmap2|normalmap|dudvmap)"?\s+"?([^"\s\}]+)"?')
+        aux_map_vtf_re = re.compile(
+            r"(?i)(?:_bump|_normal|_ssbump|_mask|_ref|_spec|_env|_lightwarp|_phong)(?:_|\d*\.vtf$)"
+        )
 
         def _vmt_is_transparent(vmt_text: str) -> bool:
             clean = re.sub(r"//[^\n]*", "", vmt_text)
@@ -2246,7 +2424,30 @@ def build_all(
                     return True
             return False
 
-        protected_vtfs: set[str] = set()
+        def _extract_vmt_bump_refs(vmt_text: str) -> list[str]:
+            clean = re.sub(r"//[^\n]*", "", vmt_text)
+            out_b: list[str] = []
+            for m in bump_ref_re.finditer(clean):
+                ref = m.group(1).strip().replace("\\", "/").lstrip("/").lower()
+                if ref.endswith(".vtf"):
+                    ref = ref[:-4]
+                if ref and not ref.startswith("_rt_"):
+                    out_b.append(f"materials/{ref}.vtf")
+            return out_b
+
+        def _has_stock_vtf(vtf_path: str) -> bool:
+            return tex.has(vtf_path) or (hl2_tex is not None and hl2_tex.has(vtf_path))
+
+        def _read_stock_vtf(vtf_path: str) -> bytes:
+            return tex.read(vtf_path) if tex.has(vtf_path) else hl2_tex.read(vtf_path)  # type: ignore[union-attr]
+
+        PROTECTED_VTF_PREFIXES = (
+            "materials/signs/", "materials/overlays/", "materials/decals/",
+            "materials/glass/", "materials/effects/", "materials/water/",
+        )
+        protected_vtfs: set[str] = set()       # unconditionally protected (graphic overlays/signs/glass/effects)
+        trans_ref_vtfs: set[str] = set()       # referenced by translucent/alphatest/decal VMT (only skip if VTF has alpha!)
+        bump_ref_vtfs: set[str] = set()        # referenced as $bumpmap/$normalmap/$dudvmap
         opaque_vmt_vtfs: set[str] = set()
         extra_vpk_vtfs: set[str] = set()
         p4_vmts = 0
@@ -2258,27 +2459,38 @@ def build_all(
             if len(parts) < 3 or parts[0] != "materials":
                 continue
             root = parts[1]
-            is_prop_mat = root == "models" and len(parts) >= 4 and parts[2].startswith("props")
+            is_prop_mat = root == "models" and len(parts) >= 4 and (
+                parts[2].startswith("props") or parts[2] in STOCK_EXTRA_WORLD_MODEL_DIRS
+            )
             is_world_mat = root not in NON_WORLD_MATERIAL_ROOTS
             # Do NOT rewrite skybox/*.vmt: Sky_HDR_DX9 crashes if $hdrbasetexture is stripped!
-            # Skyboxes flatten cleanly via their 4x4 DXT1 flat VTFs alone (handled in Pass B).
+            # Skyboxes flatten cleanly via their 4x4 flat VTFs alone (handled in Pass B).
             if not (is_world_mat or is_prop_mat):
                 continue
 
             text = misc.read_text(name)
             shader = _vmt_shader(text)
             refs = _extract_vmt_tex_refs(text)
+            for br in _extract_vmt_bump_refs(text):
+                bump_ref_vtfs.add(br)
 
-            is_transparent_or_special = (
+            is_transparent = (
                 "glass" in name
                 or "/water/" in name
                 or name.startswith("materials/water/")
-                or shader not in ("lightmappedgeneric", "worldvertextransition", "vertexlitgeneric", "unlitgeneric")
                 or _vmt_is_transparent(text)
             )
-            if is_transparent_or_special:
-                for r in refs:
-                    protected_vtfs.add(f"materials/{r}.vtf")
+            is_special_shader = shader not in (
+                "lightmappedgeneric", "worldvertextransition", "vertexlitgeneric", "unlitgeneric",
+            )
+            if is_transparent or is_special_shader:
+                # LightmappedReflective (floor_tile_001a_reflect) and opaque LightmappedGeneric under water/
+                # (water_scrolling_solid -> metal/metalchrome002) do not require alpha transparency protection.
+                if _vmt_is_transparent(text) or "glass" in name or shader == "water" or (
+                    is_special_shader and shader != "lightmappedreflective"
+                ):
+                    for r in refs:
+                        trans_ref_vtfs.add(f"materials/{r}.vtf")
                 continue
 
             # Strip proxies, bumpmaps, envmaps, detail, phong, blendmodulate, hdr sky refs
@@ -2293,14 +2505,25 @@ def build_all(
                 if not cand.startswith(("materials/models/player/", "materials/models/buildables/", "materials/models/weapons/")):
                     opaque_vmt_vtfs.add(cand)
 
-        # Also protect any VTF referenced by ANY translucent/alphatest/decal VMT anywhere in tf2_misc_dir.vpk!
+        # Also protect VTFs referenced by translucent/alphatest/decal/sign/overlay/glass/effect VMTs anywhere in tf2_misc_dir.vpk.
+        # VTFs residing inside signs/overlays/decals/glass/effects are always protected; opaque world VTFs
+        # (like dirtground001.vtf or steeldoor001.vtf with zero alpha flags) are NOT blocked by a decal/vertex-alpha VMT!
         for name in all_names:
             if not name.endswith(".vmt"):
                 continue
             text = misc.read_text(name)
-            if name.startswith(("materials/signs/", "materials/overlays/", "materials/decals/", "materials/glass/", "materials/effects/")) or _vmt_is_transparent(text):
+            for br in _extract_vmt_bump_refs(text):
+                bump_ref_vtfs.add(br)
+            is_protected_dir = name.startswith(
+                ("materials/signs/", "materials/overlays/", "materials/decals/", "materials/glass/", "materials/effects/")
+            )
+            if is_protected_dir or _vmt_is_transparent(text):
                 for r in _extract_vmt_tex_refs(text):
-                    protected_vtfs.add(f"materials/{r}.vtf")
+                    cand = f"materials/{r}.vtf"
+                    if cand.startswith(PROTECTED_VTF_PREFIXES):
+                        protected_vtfs.add(cand)
+                    else:
+                        trans_ref_vtfs.add(cand)
 
         # Pass B: Also flatten ALL remaining opaque world/prop/skybox VTFs directly in tf2_textures_dir.vpk
         # (covers .bsp-embedded VMTs on community & newer Casual maps that reference stock Valve VTFs!)
@@ -2311,44 +2534,78 @@ def build_all(
             if len(parts) < 3 or parts[0] != "materials":
                 continue
             root = parts[1]
-            is_prop_vtf = root == "models" and len(parts) >= 4 and parts[2].startswith("props")
+            is_prop_vtf = root == "models" and len(parts) >= 4 and (
+                parts[2].startswith("props") or parts[2] in STOCK_EXTRA_WORLD_MODEL_DIRS
+            )
             is_sky_vtf = root == "skybox"
             is_world_vtf = root not in NON_WORLD_MATERIAL_ROOTS
             if not (is_world_vtf or is_prop_vtf or is_sky_vtf):
                 continue
-            if any(tok in vtf_name for tok in ("_bump", "_normal", "_ssbump", "_mask", "_ref", "_spec", "_env", "_lightwarp", "_phong", "glass", "window", "fence", "grate", "chainlink", "screen", "sign", "decal", "overlay", "/water/")):
+            if not is_sky_vtf and (
+                aux_map_vtf_re.search(vtf_name)
+                or any(tok in vtf_name for tok in ("glass", "window", "fence", "grate", "chainlink", "screen", "sign", "decal", "overlay", "/water/"))
+            ):
                 continue
             if vtf_name not in opaque_vmt_vtfs:
                 extra_vpk_vtfs.add(vtf_name)
 
+        # Stock HDR RGBS dark-slate sky color: sky_hdr_dx9.cpp:227 computes 8.0 * (rgb/255) * (a/255) -> exact #1C202A!
+        QUAKE_SKYBOX_HDR_RGBS = (16, 21, 39, 4)
+
         p4_vtfs = p4_sky_vtfs = 0
         written_vtfs: set[str] = set()
         for vtf_name in sorted((opaque_vmt_vtfs | extra_vpk_vtfs) - protected_vtfs):
-            if not tex.has(vtf_name):
+            if vtf_name.startswith(PROTECTED_VTF_PREFIXES) or not _has_stock_vtf(vtf_name):
                 continue
-            if any(tok in vtf_name for tok in ("_bump", "_normal", "_ssbump", "_mask", "_spec", "_env")):
+            is_from_opaque_vmt = vtf_name in opaque_vmt_vtfs
+            if vtf_name in bump_ref_vtfs:
                 continue
-            raw_vtf = tex.read(vtf_name)
-            # Uniform matte dark-slate Quake skybox for stock LDR sky faces (r_fastsky 1 contrast!)
+            if not is_from_opaque_vmt and aux_map_vtf_re.search(vtf_name):
+                continue
+            raw_vtf = _read_stock_vtf(vtf_name)
+            # Uniform matte dark-slate Quake skybox for stock LDR faces, *side horizons (Dustbowl/Upward/tf2_04/Harvest),
+            # and stock RGBS compressed HDR skybox faces (exact #1C202A in both mat_hdr_level 0 and 2!).
             if vtf_name.startswith("materials/skybox/"):
                 stem = Path(vtf_name).stem.lower()
-                if (
-                    stem.startswith("sky_")
-                    and "_hdr" not in stem
-                    and "side" not in stem
-                    and any(stem.endswith(s) for s in ("up", "dn", "lf", "rt", "ft", "bk"))
-                    and vtf_is_flattenable_opaque(raw_vtf, allow_alpha_mask=False)
-                ):
-                    dst = p4 / vtf_name
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    dst.write_bytes(make_flat_1x1_vtf(*QUAKE_SKYBOX_RGB, QUAKE_SKYBOX_REFL))
-                    written_vtfs.add(vtf_name)
-                    p4_vtfs += 1
-                    p4_sky_vtfs += 1
+                if not stem.startswith("sky_"):
+                    continue
+                is_side = stem.endswith("side")
+                has_sky_vmt = misc.has(f"materials/skybox/{stem}.vmt")
+                if "_hdr" not in stem:
+                    if (
+                        (is_side or (has_sky_vmt and any(stem.endswith(s) for s in ("up", "dn", "lf", "rt", "ft", "bk"))))
+                        and vtf_is_flattenable_opaque(raw_vtf, allow_alpha_mask=is_side)
+                    ):
+                        dst = p4 / vtf_name
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_bytes(make_flat_1x1_vtf(*QUAKE_SKYBOX_RGB, QUAKE_SKYBOX_REFL))
+                        written_vtfs.add(vtf_name)
+                        p4_vtfs += 1
+                        p4_sky_vtfs += 1
+                else:
+                    hfmt = struct.unpack_from("<i", raw_vtf, 52)[0] if len(raw_vtf) >= 64 else -1
+                    if hfmt == 12 and (is_side or has_sky_vmt):
+                        dst = p4 / vtf_name
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_bytes(
+                            make_flat_1x1_bgra_vtf(
+                                *QUAKE_SKYBOX_HDR_RGBS, QUAKE_SKYBOX_REFL, thumb_rgb=QUAKE_SKYBOX_RGB
+                            )
+                        )
+                        written_vtfs.add(vtf_name)
+                        p4_vtfs += 1
+                        p4_sky_vtfs += 1
+                continue
+            # If referenced by any translucent/alphatest/decal VMT, protect ONLY when the VTF actually carries alpha!
+            if vtf_name in trans_ref_vtfs and vtf_has_alpha_flags(raw_vtf):
                 continue
             # For VTFs proven opaque by their VMT (we stripped $basealphaenvmapmask/$basemapalphaphongmask),
-            # allow DXT5 specular-alpha flags; for .bsp-only VTFs, require strict non-alpha flags.
-            if not vtf_is_flattenable_opaque(raw_vtf, allow_alpha_mask=(vtf_name in opaque_vmt_vtfs)):
+            # allow DXT5 specular-alpha flags and accidental NORMAL flag on diffuse $basetexture.
+            if not vtf_is_flattenable_opaque(
+                raw_vtf,
+                allow_alpha_mask=is_from_opaque_vmt,
+                allow_normal_flag=(is_from_opaque_vmt and not aux_map_vtf_re.search(vtf_name)),
+            ):
                 continue
             r, g, b, _refl = extract_vtf_avg_color(raw_vtf)
             r2, g2, b2, refl2 = desaturate_quake_world(r, g, b)
@@ -2376,18 +2633,21 @@ def build_all(
             p4_vmts += 1
             p4_grime_overlays += 1
 
-        # Pass C: Also flatten ALL opaque BSP world & custom-model VMTs + VTFs packed inside tf/maps/*.bsp LUMP_PAKFILE!
+        # Pass C: Also flatten ALL opaque BSP world & custom-model VMTs + VTFs packed inside tf/maps/*.bsp LUMP_PAKFILE
+        # (plus HL2 shared world VMTs/VTFs directly referenced in BSP LUMP_TEXDATA_STRING_DATA!).
         # Source mounts BSP LUMP_PAKFILE at HEAD via AddMapPackFile (basefilesystem.cpp:1208-1237, modelloader.cpp:3587),
         # so custom VPK materials beat BSP pakfiles when cached into CMaterialSystem::m_MaterialDict on the main menu
         # before the map mounts (FindMaterialEx returns pExistingMaterial at cmaterialsystem.cpp:2798-2801!).
         # IMPORTANT: We flatten VTFs FIRST and ONLY write a BSP VMT if EVERY $basetexture/$basetexture2 it references
-        # exists in written_vtfs or stock tf2_textures_dir.vpk (and has balanced braces) — preventing missing-texture
+        # exists in written_vtfs or stock TF2/HL2 VPKs (and has balanced braces) — preventing missing-texture
         # checkerboards during MainMenu VGUI preload before the BSP is mounted!
-        BSP_SKIP_TOKS = (
-            "glass", "/water/", "waterfall", "petal", "sign", "screen", "banner", "decal",
-            "overlay", "foliage", "leaf", "leaves", "vine", "bush", "shrub", "fern", "ivy",
-            "branch", "fence", "grate", "chainlink", "window", "sprite", "beam", "glow",
-            "fire", "flame", "smoke", "web", "wire", "net", "sky", "payload", "bomb",
+        BSP_SKIP_RE = re.compile(
+            r"(?i)(?:glass|/water/|waterfall|petal|(?:^|[/_\-])signs?(?:[/_\-\d.]|$)|screen|banner|"
+            r"(?:^|[/_\-])decals?(?:[/_\-\d.]|$)|overlays?|"
+            r"(?:^|[/_\-])(?:leaf|leaves|vines?|bush(?:es)?|shrubs?|ferns?|ivy|branch(?:es)?|fronds?)(?:[/_\-\d.]|$)|"
+            r"fence|grate|chainlink|(?:^|[/_\-])sprites?(?:[/_\-\d.]|$)|"
+            r"(?:light|sun|laser)_?beams?|glow|smoke|cobweb|spiderweb|"
+            r"(?:barbed|chicken)_?wire|wirefence|fishnet|cargonet|netting|payload|bomb)"
         )
         BSP_MODEL_SKIP_DIRS = {
             "player", "weapons", "buildables", "items", "workshop", "workshop_partner",
@@ -2406,15 +2666,28 @@ def build_all(
         bsp_vmt_texts: dict[str, str] = {}
         bsp_vtf_sources: dict[str, tuple[Path, int, int, str]] = {}
         bsp_protected_vtfs: set[str] = set(protected_vtfs)
+        bsp_trans_ref_vtfs: set[str] = set(trans_ref_vtfs)
+        bsp_bump_ref_vtfs: set[str] = set(bump_ref_vtfs)
+        hl2_world_vmts_used: set[str] = set()
         maps_dir = tf_dir / "maps"
         if maps_dir.is_dir():
             for bsp_path in sorted(maps_dir.glob("*.bsp")):
                 try:
                     with bsp_path.open("rb") as bf:
                         hdr = bf.read(8 + 64 * 16)
-                        if len(hdr) < 8 + 41 * 16 or hdr[:4] != b"VBSP":
+                        if len(hdr) < 8 + 44 * 16 or hdr[:4] != b"VBSP":
                             continue
                         pak_off, pak_len = struct.unpack_from("<ii", hdr, 8 + 40 * 16)
+                        td_off, td_len = struct.unpack_from("<ii", hdr, 8 + 43 * 16)
+                        if hl2_misc is not None and td_len > 0:
+                            bf.seek(td_off)
+                            for mat in bf.read(td_len).decode("latin1", errors="ignore").split("\x00"):
+                                ml = mat.strip().lower().replace("\\", "/").lstrip("/")
+                                if not ml:
+                                    continue
+                                cand_vmt = f"materials/{ml}.vmt"
+                                if not misc.has(cand_vmt) and hl2_misc.has(cand_vmt):
+                                    hl2_world_vmts_used.add(cand_vmt)
                         if pak_len <= 22:
                             continue
                         bf.seek(pak_off)
@@ -2450,11 +2723,17 @@ def build_all(
                                     p4_grime_overlays += 1
                                     continue
                                 txt = zf.read(info).decode("utf-8", errors="replace")
+                                for br in _extract_vmt_bump_refs(txt):
+                                    bsp_bump_ref_vtfs.add(br)
                                 if _vmt_is_transparent(txt) or nl.startswith(
                                     ("materials/signs/", "materials/overlays/", "materials/decals/", "materials/glass/", "materials/effects/")
                                 ):
                                     for r in _extract_vmt_tex_refs(txt):
-                                        bsp_protected_vtfs.add(f"materials/{r}.vtf")
+                                        cand = f"materials/{r}.vtf"
+                                        if cand.startswith(PROTECTED_VTF_PREFIXES):
+                                            bsp_protected_vtfs.add(cand)
+                                        else:
+                                            bsp_trans_ref_vtfs.add(cand)
                                     continue
                                 root = parts[1]
                                 is_prop = root == "models" and len(parts) >= 4 and parts[2] not in BSP_MODEL_SKIP_DIRS
@@ -2462,9 +2741,10 @@ def build_all(
                                 if not (is_world or is_prop):
                                     continue
                                 shader = _vmt_shader(txt)
-                                if shader not in ("lightmappedgeneric", "worldvertextransition", "vertexlitgeneric", "unlitgeneric") or any(tok in nl for tok in BSP_SKIP_TOKS):
-                                    for r in _extract_vmt_tex_refs(txt):
-                                        bsp_protected_vtfs.add(f"materials/{r}.vtf")
+                                if shader not in ("lightmappedgeneric", "worldvertextransition", "vertexlitgeneric", "unlitgeneric") or BSP_SKIP_RE.search(nl):
+                                    if shader != "lightmappedreflective":
+                                        for r in _extract_vmt_tex_refs(txt):
+                                            bsp_trans_ref_vtfs.add(f"materials/{r}.vtf")
                                     continue
                                 # Skip malformed community-map VMTs (unbalanced braces or null bytes)
                                 uncommented = re.sub(r"//[^\n]*", "", txt)
@@ -2477,25 +2757,46 @@ def build_all(
                 except Exception:
                     continue
 
-        # Step 1: Collect & flatten referenced BSP VTFs first!
+        # Also pull in opaque HL2 shared world VMTs directly referenced on TF2 maps (dev/reflectivity_*, props/hazardstrip001a, etc.)
+        if hl2_misc is not None:
+            for nl in sorted(hl2_world_vmts_used):
+                if nl in bsp_vmt_texts or (p4 / nl).exists():
+                    continue
+                if nl.startswith(("materials/signs/", "materials/overlays/", "materials/decals/", "materials/glass/", "materials/effects/", "materials/tools/", "materials/water/", "materials/skybox/")):
+                    continue
+                if BSP_SKIP_RE.search(nl):
+                    continue
+                txt = hl2_misc.read_text(nl)
+                if _vmt_is_transparent(txt):
+                    continue
+                shader = _vmt_shader(txt)
+                if shader not in ("lightmappedgeneric", "worldvertextransition", "vertexlitgeneric", "unlitgeneric"):
+                    continue
+                bsp_vmt_texts[nl] = txt
+
+        # Step 1: Collect & flatten referenced BSP / HL2 VTFs first!
         bsp_cand_vtfs: set[str] = set()
         for txt in bsp_vmt_texts.values():
             for r in _extract_vmt_tex_refs(txt):
                 cand = f"materials/{r}.vtf"
-                if not cand.startswith(("materials/models/player/", "materials/models/buildables/", "materials/models/weapons/")):
+                if not cand.startswith(("materials/models/player/", "materials/models/buildables/", "materials/models/weapons/", "materials/skybox/")):
                     bsp_cand_vtfs.add(cand)
 
         by_bsp: dict[tuple[Path, int, int], list[tuple[str, str]]] = {}
         p4_bsp_vtfs = 0
         for vn in sorted((bsp_cand_vtfs - bsp_protected_vtfs) - written_vtfs):
-            if any(tok in vn for tok in ("_bump", "_normal", "_ssbump", "_mask", "_spec", "_env")):
+            if vn.startswith(PROTECTED_VTF_PREFIXES) or vn in bsp_bump_ref_vtfs:
                 continue
             src_loc = bsp_vtf_sources.get(vn)
             if src_loc is not None:
                 by_bsp.setdefault((src_loc[0], src_loc[1], src_loc[2]), []).append((vn, src_loc[3]))
-            elif tex.has(vn):
-                raw_vtf = tex.read(vn)
-                if vtf_is_flattenable_opaque(raw_vtf, allow_alpha_mask=True):
+            elif _has_stock_vtf(vn):
+                raw_vtf = _read_stock_vtf(vn)
+                if vn in bsp_trans_ref_vtfs and vtf_has_alpha_flags(raw_vtf):
+                    continue
+                if vtf_is_flattenable_opaque(
+                    raw_vtf, allow_alpha_mask=True, allow_normal_flag=(not aux_map_vtf_re.search(vn))
+                ):
                     r, g, b, _refl = extract_vtf_avg_color(raw_vtf)
                     r2, g2, b2, refl2 = desaturate_quake_world(r, g, b)
                     dst = p4 / vn
@@ -2512,7 +2813,11 @@ def build_all(
                 with zipfile.ZipFile(_io.BytesIO(pak_bytes)) as zf:
                     for vn, member in items:
                         raw_vtf = zf.read(member)
-                        if not vtf_is_flattenable_opaque(raw_vtf, allow_alpha_mask=True):
+                        if vn in bsp_trans_ref_vtfs and vtf_has_alpha_flags(raw_vtf):
+                            continue
+                        if not vtf_is_flattenable_opaque(
+                            raw_vtf, allow_alpha_mask=True, allow_normal_flag=(not aux_map_vtf_re.search(vn))
+                        ):
                             continue
                         r, g, b, _refl = extract_vtf_avg_color(raw_vtf)
                         r2, g2, b2, refl2 = desaturate_quake_world(r, g, b)
@@ -2524,13 +2829,13 @@ def build_all(
             except Exception:
                 continue
 
-        # Step 2: ONLY write BSP VMTs whose referenced VTFs are ALL guaranteed present outside the BSP!
+        # Step 2: ONLY write BSP / HL2 VMTs whose referenced VTFs are ALL guaranteed present outside the BSP!
         p4_bsp_vmts = 0
         for nl, txt in bsp_vmt_texts.items():
             refs = _extract_vmt_tex_refs(txt)
             if not refs:
                 continue
-            if not all((f"materials/{r}.vtf" in written_vtfs or tex.has(f"materials/{r}.vtf")) for r in refs):
+            if not all((f"materials/{r}.vtf" in written_vtfs or _has_stock_vtf(f"materials/{r}.vtf")) for r in refs):
                 continue
             patched, _ch1 = _strip_proxies_block(txt)
             patched, _ch2 = _strip_vmt_keys(patched, STRIP_KEYS_FLAT_WORLD_PROPS)
@@ -2547,20 +2852,21 @@ def build_all(
             addon_name="TF2 FPS 04 - Complete CleanTF2+ Flat World, Props & Skybox",
             mod_type="Texture",
             description=(
-                "Quake-contrast CleanTF2+-style flat texture suite covering ALL stock world folders, ALL models/props_* "
-                "folders, uniform matte dark-slate skyboxes (#1C202A), selective cosmetic grime overlay blanking, AND "
-                "BSP-packed custom map/prop textures using 136-byte 4x4 DXT1 VTFs desaturated to ~22% saturation and "
-                "[0.16, 0.62] luminance so neon players pop off every surface. Preserves fences, grates, glass, foliage, "
-                "signs, and gameplay overlays (zero wallhacks)."
+                "Quake-contrast CleanTF2+-style flat texture suite covering ALL stock world folders (incl. lights/ & "
+                "HL2 shared world textures), ALL stock prop/world-model folders, uniform matte dark-slate LDR & HDR "
+                "skyboxes (#1C202A, incl. Dustbowl/Upward/tf2_04/Harvest *side horizons), selective cosmetic grime "
+                "overlay blanking, AND BSP-packed custom map/prop textures using 136-byte 4x4 DXT1 VTFs desaturated "
+                "to ~22% saturation and [0.16, 0.62] luminance so neon players pop off every surface. Preserves "
+                "fences, grates, glass, foliage, signs, and gameplay overlays (zero wallhacks)."
             ),
             contents=[
-                f"{p4_vmts} stripped flat/grime VMTs ({p4_bsp_vmts} BSP, {p4_grime_overlays} grime overlays)",
-                f"{p4_vtfs} Quake-muted 4x4 DXT1 flat VTFs ({p4_bsp_vtfs} BSP, {p4_sky_vtfs} matte dark-slate sky faces)",
+                f"{p4_vmts} stripped flat/grime VMTs ({p4_bsp_vmts} BSP/HL2, {p4_grime_overlays} grime overlays)",
+                f"{p4_vtfs} Quake-muted 4x4 flat VTFs ({p4_bsp_vtfs} BSP/HL2, {p4_sky_vtfs} matte dark-slate LDR+HDR sky faces)",
             ],
         )
         print(
-            f"[4/6 tf2fps_04_flat_world_props] {p4_vmts} VMTs (+{p4_bsp_vmts} BSP, {p4_grime_overlays} grime $no_draw) + "
-            f"{p4_vtfs} Quake-muted 4x4 DXT1 VTFs (+{p4_bsp_vtfs} BSP, {p4_sky_vtfs} dark-slate sky)"
+            f"[4/6 tf2fps_04_flat_world_props] {p4_vmts} VMTs (+{p4_bsp_vmts} BSP/HL2, {p4_grime_overlays} grime $no_draw) + "
+            f"{p4_vtfs} Quake-muted 4x4 flat VTFs (+{p4_bsp_vtfs} BSP/HL2, {p4_sky_vtfs} dark-slate sky)"
         )
 
         # -------------------------------------------------------------------
@@ -2817,16 +3123,18 @@ def build_all(
         #   - Overrides Package 2's relocated console/models/player/ VMTs cleanly via load order
         #   - Toggleable independently on/off in casual-pre-loader without touching Package 2!
         # Palette: High-Contrast Team Neon + Hybrid Quake Glow (80% self-lit + 20% 3D shading)
-        #   RED body=#FF1824, RED head=#FFEC20 (gold), RED accent=#FF6028, RED Uber=#FFD6E0
-        #   BLU body=#00AEFF, BLU head=#C0FFFF (ice-cyan), BLU accent=#54E0FF, BLU Uber=#D4F2FF
-        #   Pyro uses a 128x128 UV-segmented 2-tone DXT1 VTF (NOLOD) so Pyro's head also pops!
+        #   RED body=#FF1824, RED head=#FFEC20 (gold), RED accent=#FF6028, RED proj=#FF3814, RED Uber=#FFD6E0
+        #   BLU body=#00AEFF, BLU head=#C0FFFF (ice-cyan), BLU accent=#54E0FF, BLU proj=#00E0FF, BLU Uber=#D4F2FF
+        #   Neutral projectiles (rockets, sentry rockets, arrows, baseball, jars, cleaver, sapper) = #C4FF20 (90% self-lit)
+        #   All 5 shared-UV classes (Scout, Soldier, Pyro, Engineer, Sniper) use 512x256 conservative all-LOD
+        #   body-priority POINTSAMPLE+NOMIP+NOLOD 2-tone DXT5 VTFs -> zero head-colored specks on bodies!
         p6 = clean_dir(out_dir / "tf2fps_06_quake_brightskins")
         q_tex_rel = "console/models/player/tf2fps_quake"
         q_tex_dir = p6 / "materials" / q_tex_rel
         q_tex_dir.mkdir(parents=True, exist_ok=True)
 
         QUAKE_SELF_ILLUM_ALPHA = 204  # linear 0.80 in DXT5 base alpha -> 80% neon glow + 20% 3D shading (1 texture bind!)
-        QUAKE_PROJ_ILLUM_ALPHA = 230  # linear 0.90 in DXT5 base alpha -> ultra-visible sticky traps & pipes!
+        QUAKE_PROJ_ILLUM_ALPHA = 230  # linear 0.90 in DXT5 base alpha -> ultra-visible projectiles & sticky traps!
         QUAKE_PALETTE: dict[str, tuple[int, int, int]] = {
             "red_body": (255, 24, 36),
             "red_head": (255, 236, 32),
@@ -2838,6 +3146,7 @@ def build_all(
             "blue_accent": (84, 224, 255),
             "blue_proj": (0, 224, 255),
             "blue_uber": (212, 242, 255),
+            "neutral_proj": (196, 255, 32),
         }
         p6_vtfs = 0
         for tname, (cr, cg, cb) in QUAKE_PALETTE.items():
@@ -2854,8 +3163,8 @@ def build_all(
                 )
             p6_vtfs += 1
 
-        # Build crisp 128x128 exact-triangle-rasterized 2-tone DXT5 VTFs (with alpha=204 embedded!)
-        # for all 5 classes whose head/hat/helmet bodyparts share material 0 with the body.
+        # Build crisp 512x256 conservative all-LOD body-priority POINTSAMPLE+NOMIP+NOLOD 2-tone DXT5 VTFs
+        # (with alpha=204 embedded!) for all 5 classes whose head/hat/helmet bodyparts share material 0 with the body.
         TWO_TONE_BODY_CLASSES: dict[str, set[str]] = {
             "scout": {"hat", "headphones"},
             "soldier": {"hat"},
@@ -2864,15 +3173,15 @@ def build_all(
             "sniper": {"hat"},
         }
         for cls_name, head_bps in TWO_TONE_BODY_CLASSES.items():
-            uv_mask = build_bodypart_uv_mask(misc, cls_name, head_bps, size=128)
+            uv_mask, body_grid = build_bodypart_uv_mask(misc, cls_name, head_bps, width=512, height=256)
             (q_tex_dir / f"{cls_name}_red.vtf").write_bytes(
                 make_two_tone_dxt5_vtf(
-                    uv_mask, QUAKE_PALETTE["red_body"], QUAKE_PALETTE["red_head"], alpha=QUAKE_SELF_ILLUM_ALPHA
+                    uv_mask, body_grid, QUAKE_PALETTE["red_body"], QUAKE_PALETTE["red_head"], alpha=QUAKE_SELF_ILLUM_ALPHA
                 )
             )
             (q_tex_dir / f"{cls_name}_blue.vtf").write_bytes(
                 make_two_tone_dxt5_vtf(
-                    uv_mask, QUAKE_PALETTE["blue_body"], QUAKE_PALETTE["blue_head"], alpha=QUAKE_SELF_ILLUM_ALPHA
+                    uv_mask, body_grid, QUAKE_PALETTE["blue_body"], QUAKE_PALETTE["blue_head"], alpha=QUAKE_SELF_ILLUM_ALPHA
                 )
             )
             p6_vtfs += 2
@@ -3005,6 +3314,17 @@ def build_all(
             dst.write_text(vmt_out, encoding="utf-8")
             p6_vmts += 1
 
+        # Shared UberCharge materials used by Ubered Medic backpacks & Ubered Spy disguise masks (../../effects/invulnfx_*)
+        for inv_vmt, inv_tex in (
+            ("materials/models/effects/invulnfx_red.vmt", "red_uber"),
+            ("materials/models/effects/invulnfx_blue.vmt", "blue_uber"),
+        ):
+            if misc.has(inv_vmt):
+                dst = p6 / "materials" / "console" / inv_vmt.removeprefix("materials/")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(_quake_uber_vmt(inv_tex), encoding="utf-8")
+                p6_vmts += 1
+
         def _quake_static_vmt(tex_key: str) -> str:
             """Zero-proxy single-texture-bind brightskin for projectiles & Engineer buildings."""
             return (
@@ -3017,10 +3337,13 @@ def build_all(
                 "}\n"
             )
 
-        # High-contrast team-neon Stickybombs, Demoman Pipes/Cannonballs, and Engineer Buildings
-        # (all MDLs are already relocated under console/ by Package 2 -> 100% native sv_pure 1, zero $ignorez!)
+        # High-contrast neon coverage for ALL TF2 projectiles (team-colored + neutral) & Engineer buildings/sappers
+        # (all MDLs are relocated under console/ by Package 2 -> 100% native sv_pure 1, zero $ignorez!)
+        SYNTHETIC_PROJ_VMTS = {
+            "materials/models/weapons/w_rocket_airstrike/c_atom_launcher.vmt",
+        }
         NEON_PROJ_BUILD_VMTS: dict[str, str] = {
-            # Stickybombs (stock, Scottish Resistance, Quickiebomb, Sticky Jumper)
+            # Stickybombs (Stock, Scottish Resistance, Sticky Jumper, Quickiebomb Launcher)
             "materials/models/weapons/w_stickybomb/w_stickybomb_red.vmt": "red_proj",
             "materials/models/weapons/w_stickybomb/w_stickybomb_blue.vmt": "blue_proj",
             "materials/models/weapons/w_stickybomb/w_stickybomb_d_red.vmt": "red_proj",
@@ -3029,18 +3352,70 @@ def build_all(
             "materials/models/weapons/w_stickybomb/w_stickybomb2_blue.vmt": "blue_proj",
             "materials/models/weapons/w_stickybomb/w_stickybomb3_red.vmt": "red_proj",
             "materials/models/weapons/w_stickybomb/w_stickybomb3_blue.vmt": "blue_proj",
-            # Demoman Pipes, Iron Bomber, Loose Cannon
+            "materials/models/workshop/weapons/c_models/c_kingmaker_sticky/w_kingmaker_stickybomb_red.vmt": "red_proj",
+            "materials/models/workshop/weapons/c_models/c_kingmaker_sticky/w_kingmaker_stickybomb_blue.vmt": "blue_proj",
+            "materials/models/workshop/weapons/c_models/c_kingmaker_sticky/w_kingmaker_stickybomb_metal_red.vmt": "red_proj",
+            "materials/models/workshop/weapons/c_models/c_kingmaker_sticky/w_kingmaker_stickybomb_metal_blue.vmt": "blue_proj",
+            # Demoman Pipes (Stock & Loch-n-Load), Iron Bomber, Loose Cannon
             "materials/models/weapons/w_grenade_grenadelauncher/w_grenade_red.vmt": "red_proj",
             "materials/models/weapons/w_grenade_grenadelauncher/w_grenade_blue.vmt": "blue_proj",
             "materials/models/workshop/weapons/c_models/c_quadball/w_quadball_grenade_red.vmt": "red_proj",
             "materials/models/workshop/weapons/c_models/c_quadball/w_quadball_grenade_blue.vmt": "blue_proj",
             "materials/models/weapons/w_cannonball/w_cannonball_red.vmt": "red_proj",
             "materials/models/weapons/w_cannonball/w_cannonball_blue.vmt": "blue_proj",
-            # Engineer Buildings (keeps screens, Wrangler shields, blueprints & teleporter direction arrows intact)
+            # Soldier Rockets (Stock/Original/Direct Hit/Black Box/Liberty/Beggar's/Jumper), Air Strike & Lvl 3 Sentry Rockets
+            "materials/models/weapons/w_rocketlauncher/w_rocket01.vmt": "neutral_proj",
+            "materials/models/weapons/w_rocket_airstrike/c_atom_launcher.vmt": "neutral_proj",
+            "materials/models/buildables/sentry3/4rockets.vmt": "neutral_proj",
+            # Pyro Flares (Flare Gun, Detonator, Scorch Shot) & Gas Passer
+            "materials/models/weapons/c_items/c_flaregun_shell.vmt": "red_proj",
+            "materials/models/weapons/c_items/c_flaregun_shell_blue.vmt": "blue_proj",
+            "materials/models/weapons/c_items/c_gascan.vmt": "red_proj",
+            "materials/models/weapons/c_items/c_gascan_blu.vmt": "blue_proj",
+            # Medic Syringes, Crusader's Crossbow & Festive Crossbow Bolts
+            "materials/models/weapons/syringe_projectile/syringe_projectile.vmt": "red_proj",
+            "materials/models/weapons/syringe_projectile/syringe_projectile_blue.vmt": "blue_proj",
+            "materials/models/weapons/c_items/c_crusaders_crossbow_xmas_proj.vmt": "red_proj",
+            "materials/models/weapons/c_items/c_crusaders_crossbow_xmas_proj_blue.vmt": "blue_proj",
+            "materials/models/workshop/weapons/c_models/c_crusaders_crossbow/c_crusaders_crossbow_xmas_proj.vmt": "red_proj",
+            "materials/models/workshop/weapons/c_models/c_crusaders_crossbow/c_crusaders_crossbow_xmas_proj_blue.vmt": "blue_proj",
+            # Engineer Rescue Ranger Bolts
+            "materials/models/weapons/w_repair_claw/w_repair_claw_red.vmt": "red_proj",
+            "materials/models/weapons/w_repair_claw/w_repair_claw_blue.vmt": "blue_proj",
+            # Sniper Huntsman / Fortified Compound Arrows
+            "materials/models/weapons/c_items/c_arrow.vmt": "neutral_proj",
+            "materials/models/weapons/c_items/c_arrow_xms.vmt": "neutral_proj",
+            "materials/models/weapons/w_arrow/w_arrow.vmt": "neutral_proj",
+            # Scout Sandman Baseball, Wrap Assassin Bauble & Flying Guillotine
+            "materials/models/weapons/v_baseball/baseball_sheet.vmt": "neutral_proj",
+            "materials/models/weapons/c_items/c_xms_festive_ornament.vmt": "red_proj",
+            "materials/models/weapons/c_items/c_xms_festive_ornament_blue.vmt": "blue_proj",
+            "materials/models/workshop_partner/weapons/c_models/c_sd_cleaver/c_sd_cleaver.vmt": "neutral_proj",
+            "materials/models/workshop_partner/weapons/c_models/c_sd_cleaver/c_sd_cleaver_bloody.vmt": "neutral_proj",
+            "materials/models/weapons/c_items/c_sd_meatcleaver.vmt": "neutral_proj",
+            "materials/models/weapons/c_items/c_sd_meatcleaver_bloody.vmt": "neutral_proj",
+            # Jarate, Festive Jarate, Mad Milk & Bread Monster Jars (keeps translucent glass intact)
+            "materials/models/weapons/c_items/c_urinejar_urine.vmt": "neutral_proj",
+            "materials/models/weapons/c_items/c_urinejar_cap.vmt": "neutral_proj",
+            "materials/models/weapons/c_items/c_xms_urinejar.vmt": "red_proj",
+            "materials/models/weapons/c_items/c_xms_urinejar_blue.vmt": "blue_proj",
+            "materials/models/workshop/weapons/c_models/c_madmilk/c_madmilk_liquid.vmt": "neutral_proj",
+            "materials/models/weapons/c_items/c_mad_milk_liquid.vmt": "neutral_proj",
+            "materials/models/weapons/c_items/c_breadmonster.vmt": "neutral_proj",
+            "materials/models/weapons/c_items/c_breadmonster_goo.vmt": "neutral_proj",
+            "materials/models/weapons/c_items/c_breadmonster_jar.vmt": "neutral_proj",
+            "materials/models/weapons/c_items/c_breadmonster_milk.vmt": "neutral_proj",
+            "materials/models/weapons/c_items/c_specimin_jar.vmt": "neutral_proj",
+            # Cow Mangler / Pomson / Bison Energy Ball & Grappling Hook
+            "materials/models/weapons/w_drg_ball/w_drg_ball.vmt": "neutral_proj",
+            "materials/models/weapons/c_items/c_grappling_hook.vmt": "neutral_proj",
+            # Engineer Buildings & Placed Sappers (keeps screens, Wrangler shields, blueprints & teleporter direction arrows intact)
             "materials/models/buildables/sentry1/sentry1.vmt": "red_body",
             "materials/models/buildables/sentry1/sentry1_blue.vmt": "blue_body",
             "materials/models/buildables/sentry1/mini_sentry_red.vmt": "red_proj",
             "materials/models/buildables/sentry1/mini_sentry_blue.vmt": "blue_proj",
+            "materials/models/buildables/sentry1/mini_sentry_light_red.vmt": "red_head",
+            "materials/models/buildables/sentry1/mini_sentry_light_blue.vmt": "blue_head",
             "materials/models/buildables/sentry2/sentry2.vmt": "red_body",
             "materials/models/buildables/sentry2/sentry2_blue.vmt": "blue_body",
             "materials/models/buildables/sentry3/sentry3.vmt": "red_body",
@@ -3055,10 +3430,11 @@ def build_all(
             "materials/models/buildables/toolbox/toolbox_blue.vmt": "blue_accent",
             "materials/models/buildables/repair/repair_red.vmt": "red_accent",
             "materials/models/buildables/repair/repair_blue.vmt": "blue_accent",
+            "materials/models/buildables/sapper/sapper_deployed.vmt": "neutral_proj",
         }
         p6_proj_build = 0
         for vmt_path, tex_key in NEON_PROJ_BUILD_VMTS.items():
-            if not misc.has(vmt_path):
+            if not (misc.has(vmt_path) or vmt_path in SYNTHETIC_PROJ_VMTS):
                 continue
             dst = p6 / "materials" / "console" / vmt_path.removeprefix("materials/")
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -3072,14 +3448,17 @@ def build_all(
             mod_type="Skin",
             description=(
                 "Quake-style High-Contrast Team Neon brightskins with Hybrid Glow (~80% self-lit + 20% 3D shading) "
-                "across ALL 9 classes (incl. 128x128 exact-triangle-rasterized 2-tone heads for Pyro, Soldier, Engineer, "
-                "Scout & Sniper) PLUS 90%-lit neon Stickybombs, Demoman Pipes/Cannonballs, and Engineer Buildings. "
-                "Pre-prefixed under console/ for native sv_pure 1 support; preserves Spy cloak shimmer, UberCharge "
-                "fade flashing, disguise masks, Sniper sunglasses, and clean first-person arms. Zero $ignorez; Wine-free."
+                "across ALL 9 classes (incl. 512x256 conservative all-LOD body-priority POINTSAMPLE+NOMIP 2-tone heads "
+                "for Pyro, Soldier, Engineer, Scout & Sniper — zero head specks on bodies) PLUS 90%-lit neon coverage "
+                "for ALL projectiles (Stickybombs incl. Quickiebomb, Pipes/Cannonballs, Rockets/Air Strike/Sentry Rockets, "
+                "Flares, Syringes/Crossbow, Rescue Ranger, Arrows, Balls/Baubles/Cleaver, Jars/Milk/Gas) and Engineer "
+                "Buildings/Sappers. Pre-prefixed under console/ for native sv_pure 1 support; preserves Spy cloak shimmer, "
+                "UberCharge fade flashing (incl. Medic backpack & Spy mask), disguise masks, Sniper sunglasses, and clean "
+                "first-person arms. Zero $ignorez; Wine-free."
             ),
             contents=[
-                f"{p6_vmts} single-bind brightskin VMTs (all 9 classes + {p6_proj_build} projectiles & buildings)",
-                f"{p6_vtfs} tiny VTFs (8x 160B DXT5 solid + 2x 136B DXT1 Uber + 10x 128x128 triangle-exact DXT5 2-tone)",
+                f"{p6_vmts} single-bind brightskin VMTs (all 9 classes + Uber backpack/mask + {p6_proj_build} projectiles & buildings)",
+                f"{p6_vtfs} tiny VTFs (9x 160B DXT5 solid + 2x 136B DXT1 Uber + 10x 512x256 POINTSAMPLE+NOMIP DXT5 2-tone)",
             ],
         )
         print(
@@ -3180,6 +3559,10 @@ def build_all(
     finally:
         misc.close()
         tex.close()
+        if hl2_misc is not None:
+            hl2_misc.close()
+        if hl2_tex is not None:
+            hl2_tex.close()
 
 
 def main() -> None:
