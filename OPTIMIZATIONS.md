@@ -1,99 +1,125 @@
-# Inside TF2 Casual Daily-Driver Stack v10: Architecture & Engine Mechanics
+# Inside TF2 Casual Daily-Driver Stack v11: Source Engine Mechanics, Verified Citations & Isolated Ablations
 
-This document explains **why** every optimization in `tf2-daily-fps-pack` exists and **how** it works inside Valve's Source Engine (`tf2_src`), binary asset formats (`.mdl`, `.vvd`, `.dx90.vtx`, `.phy`, `.vtf`, `.vmt`, `.pcf`, `.bsp`), VGUI2, and `sv_pure 1` via `casual-pre-loader`.
+This document is an **educational Source Engine reference**, not a "trust me bro" config dump. Every binary asset patch, HUD fix, and ConVar in `tf2-daily-fps-pack` is:
 
-Every optimization here was discovered by profiling real 24-player and 100-player demos—including heavy 2026 EU Casual maps (`pl_swiftwater_final1`, `koth_suijin`, `pl_embargo`, `pl_patagonia`, `pl_citadel`)—with `tf2bench` (`--vprof` paired A/B + un-instrumented multi-pass runs) and inspecting the exact C++ hot paths in the Source Engine.
+1. **Traced to exact C++ code** in Valve's publicly available 2020 Source Engine snapshot ([`OthmanAba/TeamFortress2`](https://github.com/OthmanAba/TeamFortress2/tree/master/tf2_src), referenced throughout as `tf2_src`), with clickable file/line citations and verbatim excerpts.
+2. **Measured in isolation against pure vanilla `mastercomfig 9.100.1 low`** (no custom `modules.cfg`, no mastercomfig addons, stock Valve HUD, pristine stock TF2 assets, `fpscap=unlimited`, `mat_forcehardwaresync 1`, real low-latency PipeWire audio `snd_mixahead 0.025`, native `2560×1440`) using [`tf2bench`](https://github.com/Naxeron/tf2bench) (un-instrumented real-time MangoHud captures + `--vprof` CPU scope attribution).
+3. **Audited ruthlessly for placebo, redundant, or inverted tweaks**: anything that turned out to be dead code, slower than default, clamped on `sv_cheats 0`, or redundant with `mastercomfig low` was **deleted** from the pack and documented in [Section 10](#10-convars--tweaks-we-audited-and-cut-zero-config-dump-policy).
+
+> **Note on `tf2_src` (2020) vs. Live 64-bit TF2 (2026, build `27330496`)**:
+> Almost all core rendering, animation, particle, VGUI2, and ConVar hot paths match byte-for-byte. Where live 64-bit TF2 has diverged from the 2020 snapshot (for example, `tf_ui_version` bumped from `"1"` to `"3"`, `mat_picmip` expanded to `-10..4`, `tf_water_resolution` added, and `phyheader_t::checkSum`), we call it out explicitly—and we also verify claims live in TF2's console (such as confirming `r_lod` is **still** clamped to `[-1, 2]` on `sv_cheats 0`).
 
 ---
 
 ## Table of Contents
 
 1. [Why TF2 Is CPU-Bound & Design Invariants](#1-why-tf2-is-cpu-bound--design-invariants)
-2. [How `sv_pure 1` and `casual-pre-loader` Actually Work](#2-how-sv_pure-1-and-casual-pre-loader-actually-work)
+2. [How `sv_pure 1`, BSP `LUMP_PAKFILE` & `casual-pre-loader` Actually Work](#2-how-sv_pure-1-bsp-lump_pakfile--casual-pre-loader-actually-work)
 3. [Package 1: Ultra 0-BP Null Cosmetics, Festivizers & Gibs](#3-package-1-ultra-0-bp-null-cosmetics-festivizers--gibs)
-4. [Package 2: Player/Weapon MDLs, Bodygroup Locks, `$no_draw` & Cheap Water](#4-package-2-playerweapon-mdls-bodygroup-locks-no_draw--cheap-water)
-5. [Package 3: DMX Binary Particle Compiler & Garbage Collector](#5-package-3-dmx-binary-particle-compiler--garbage-collector)
+4. [Package 2: Player/Weapon MDLs, Bodygroup Locks, VMT Stripping, `$no_draw` & Cheap Water](#4-package-2-playerweapon-mdls-bodygroup-locks-vmt-stripping-no_draw--cheap-water)
+5. [Package 3: DMX Binary Particle Compiler, Garbage Collector & the 52-Ray Bug](#5-package-3-dmx-binary-particle-compiler-garbage-collector--the-52-ray-bug)
 6. [Package 4: Quake-Contrast Flat World, Props, Skybox & BSP Pakfiles](#6-package-4-quake-contrast-flat-world-props-skybox--bsp-pakfiles)
-7. [Package 5: Lean `technohud` — Two Deep VGUI2 Engine Fixes](#7-package-5-lean-technohud--two-deep-vgui2-engine-fixes)
-8. [Package 6: Single-Bind DXT5 Quake Brightskins & Exact UV Rasterization](#8-package-6-single-bind-dxt5-quake-brightskins--exact-uv-rasterization)
-9. [Console Variables (`autoexec_fps_overrides.cfg`) by Engine Subsystem](#9-console-variables-autoexec_fps_overridescfg-by-engine-subsystem)
-10. [Dead Ends, Source Myths & Lessons Learned](#10-dead-ends-source-myths--lessons-learned)
-11. [Benchmarking Methodology, Isolated Ablations & VPROF Breakdown](#11-benchmarking-methodology-isolated-ablations--vprof-breakdown)
+7. [Package 5a & 5b: VGUI2 Fixes — The 1440p/1080p `CTFTeamStatus` Hitch & Zero-Refract Sniper No-Scope](#7-package-5a--5b-vgui2-fixes--the-1440p1080p-ctfteamstatus-hitch--zero-refract-sniper-no-scope)
+8. [Package 6: Single-Bind DXT5 Quake Brightskins, Exact UV Rasterization & ÜberCharge Fresnel Fix](#8-package-6-single-bind-dxt5-quake-brightskins-exact-uv-rasterization--übercharge-fresnel-fix)
+9. [Audited Console Variables (`autoexec_fps_overrides.cfg`) — Strictly Beyond `mastercomfig low`](#9-audited-console-variables-autoexec_fps_overridescfg--strictly-beyond-mastercomfig-low)
+10. [ConVars & Tweaks We Audited and Cut (Zero Config-Dump Policy)](#10-convars--tweaks-we-audited-and-cut-zero-config-dump-policy)
+11. [Complete Isolated Ablation Tables & VPROF CPU Budget Breakdown](#11-complete-isolated-ablation-tables--vprof-cpu-budget-breakdown)
 12. [Bonus: How Far Can `sv_cheats 0` Go? The `2,198 FPS` Theoretical Ceiling](#12-bonus-how-far-can-sv_cheats-0-go-the-2198-fps-theoretical-ceiling)
 
 ---
 
 ## 1. Why TF2 Is CPU-Bound & Design Invariants
 
-On modern hardware (for example, a Ryzen 7 7800X3D + RX 9070 XT at native 2560×1440), TF2's GPU sits at **19%–35% utilization** even during chaotic 24-player and 100-player teamfights. Nearly all frametime cost lives on Source's **single main simulation/render-submission thread**:
+On modern hardware (Ryzen 7 7800X3D + RX 9070 XT at native `2560×1440`), TF2's GPU sits at **19%–35% utilization** even during chaotic 24-player and 100-player teamfights. Profiling vanilla `mastercomfig 9.100.1 low` on `sbmrk24.dem` (`pl_barnblitz`, 24p) with `--vprof` shows `CEngine::Frame` averaging **`1.643 ms/frame`** on Source's single main simulation/render-submission thread:
 
-- **Entity animation & bone setup** (`C_BaseAnimating::SetupBones`, `StandardBlendingRules`, `MaintainSequenceTransitions`, `CBoneMergeCache`, IK solving, procedural/jiggle bones, facial flexes)
-- **Scene traversal & draw submission** (`CViewRender`, dual-pass water views, material proxy evaluation, texture binding, dynamic shadow bookkeeping)
-- **Particle simulation** (`CParticleCollection::Simulate`, trace collisions, noise operators, sorting, child-system fan-out)
-- **VGUI2 HUD layout & repainting** (`CTFTeamStatus::PerformLayout`, `ApplySchemeSettings`, `CHudScope::Paint` refraction copies, looping HUD animations)
-- **Audio spatial DSP raycasting** (`DAS_CheckNewRoomDSP`)
+- **`C_BaseAnimating::SetupBones`** (`0.379 ms/f`, **23.1%** of the entire frame across `153.0` calls/frame): `StandardBlendingRules` (`0.230 ms/f`), `BuildTransformations` (`0.122 ms/f`), `MaintainSequenceTransitions` (`0.036 ms/f`), cosmetic `CBoneMergeCache` merges, foot IK raycasts, flexes, and procedural/jiggle bones.
+- **`CViewRender::DrawOpaqueRenderables` & `DrawTranslucentRenderables`** (`0.404 ms/f`, **24.6%**): studio model setup, synchronous main-thread material proxy execution, dynamic shader state rebuilds, and shadow/world draw passes (`DrawWorld = 0.064 ms/f`).
+- **`ParticleMgr()->Simulate` & `CNewParticleEffect::DrawModel`** (`0.224 + 0.071 ms/f`, **18.0%**): 115.7 simulated collections/frame, trace collisions (including Valve's 52-ray bug), noise SIMD operators, sorting (`64.0` heap sorts/frame), and attachment-driven `SetupBones` callbacks.
+- **VGUI2 HUD** (`VGui_DrawHud 0.108 ms/f` + `CEngineVGui::Simulate 0.049 ms/f` with **`6–15 ms` spikes**): `CTFTeamStatus::PerformLayout()` proportional-rounding cascades, `CHudScope::Paint()` refraction copies, and looping HUD animations.
+- **Software occlusion & shadow bookkeeping** (`CClientShadowMgr::PreRender 0.051 ms/f`, `COcclusionSystem::IsOccluded 0.028 ms/f`).
 
-Standard config-only packs (`autoexec.cfg` / `mastercomfig`) can only toggle ConVars—they cannot remove the hundreds of cosmetics merging bones onto players, strip player IK chains and sequence cross-fades, garbage-collect particle operator graphs, flatten BSP-packed community textures, or fix VGUI2 proportional-rounding hitches. That is why this pack pairs lean ConVars with surgical binary transforms on TF2's actual assets.
+Config-only packs (`autoexec.cfg` / `mastercomfig`) can only toggle ConVars—our isolated ConVar sweep shows that **all verified ConVar tweaks beyond vanilla `mastercomfig low` combined add `+35.6 FPS` (`+6.5%`)**, whereas pairing those lean ConVars with surgical binary asset transforms pushes `sbmrk24.dem` from **`545.28 → 829.33–831.84 FPS` (`+286.6 FPS` / `+52.6%`)** and live Casual `swift.dem` from **`535.91 → 830.49 FPS` (`+294.6 FPS` / `+55.0%`)**!
 
 ### Three Non-Negotiable Invariants
 
 1. **Minimum Input-to-Photon Latency First**:
-   - **`mat_forcehardwaresync 1` is never disabled.** In `materialsystem/cmaterialsystem.cpp:3490`, `ForceHWSync()` calls `pRenderContext->ForceHardwareSync()` before beginning the next frame, preventing the CPU from queuing extra buffered frames ahead of the GPU. Turning it off can inflate benchmark FPS numbers while adding frames of input latency—an unacceptable trade-off for twitch shooters.
+   - **`mat_forcehardwaresync 1` is never disabled.** Inside `CMaterialSystem::BeginFrame()` ([`materialsystem/cmaterialsystem.cpp:3490-3494`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/materialsystem/cmaterialsystem.cpp#L3490-L3494)), checking `g_config.ForceHWSync()` ([`public/materialsystem/materialsystem_config.h:57`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/public/materialsystem/materialsystem_config.h#L57)) calls `pRenderContext->ForceHardwareSync()` so the CPU cannot queue buffered frames ahead of the GPU:
+     ```cpp
+     // materialsystem/cmaterialsystem.cpp:3490-3494
+     if ( g_config.ForceHWSync() && (IsPC() || m_ThreadMode != MATERIAL_QUEUED_THREADED) )
+     {
+         tmZoneFiltered( TELEMETRY_LEVEL0, 50, TMZF_NONE, "ForceHardwareSync" );
+         pRenderContext->ForceHardwareSync();
+     }
+     ```
+     Turning it off adds queued-frame input lag for a tiny synthetic FPS bump (`+3.9 FPS` in `exp-05`)—an unacceptable trade-off for twitch shooters.
    - **Real low-latency audio mixing stays enabled** (`snd_mixahead 0.025`, zero `-nosound` benchmark cheating).
 2. **Fair Play & Competitive Clarity (Zero Blatant Cheats)**:
-   - Zero `$ignorez` / wallhacks anywhere.
-   - Fences, grates, glass, foliage, payload carts, signs, and gameplay overlays stay intact.
-   - Enemy Spy cloak invisibility & shimmer (`spy_invis` + `$cloakPassEnabled 1`) is preserved on all `223` player body VMTs, and `disguise.pcf` + `effects/smoke/smokelit.vmt` remain completely untouched.
-   - ÜberCharge fade-out flashing (`InvulnLevel` proxy chain) stays unmistakable.
-   - Functional gameplay wearables (Razorback, Darwin's Danger Shield, Cozy Camper, Ali Baba's Wee Booties, Bootlegger, Mantreads) and all `56` Scout/Demo shoe-hiding cosmetics stay intact so real mercs never lose their feet, while vanilla TF2's disguised-Spy missing-feet tell still works.
+   - Zero `$ignorez` / wallhacks anywhere; fences, grates, glass, foliage, payload carts, signs, and gameplay overlays stay intact.
+   - Enemy Spy cloak invisibility & shimmer (`spy_invis` + `$cloakPassEnabled 1`) is preserved on all `223` player body VMTs, and `disguise.pcf` + `effects/smoke/smokelit.vmt` remain untouched.
+   - **Verified working ÜberCharge fade-out flashing** in **both** Package 2 (stock textures) and Package 6 (Quake brightskins), even under `mat_bumpmap 0; mat_phong 0`!
+   - Functional gameplay wearables (Razorback, Darwin's Danger Shield, Cozy Camper, Booties, Bootlegger, Mantreads) and all `56` Scout/Demo shoe-hiding cosmetics stay intact so real mercs never lose their feet, while vanilla TF2's disguised-Spy missing-feet tell still works.
 3. **100% Wine-Free & `sv_pure 1` Native**:
-   - Every package triggers **`0` QuickPrecache actions** in `casual-pre-loader` (never requiring `wine` + `studiomdl.exe`).
+   - Every package triggers **`0` QuickPrecache actions** in `casual-pre-loader` (never needing `wine` + `studiomdl.exe`).
 
 ---
 
-## 2. How `sv_pure 1` and `casual-pre-loader` Actually Work
+## 2. How `sv_pure 1`, BSP `LUMP_PAKFILE` & `casual-pre-loader` Actually Work
 
-Valve Casual servers run `sv_pure 1` with `pure_server_minimal.txt` (`engine/pure_server.cpp:115`, `engine/sv_main.cpp:158`). That whitelist enforces VPK CRC checks on most stock `models/`, `materials/`, and `particles/` paths—**but** leaves four well-defined engine mechanisms that `casual-pre-loader` and this pack combine cleanly:
+Valve Casual servers run `sv_pure 1`. In `CPureServerWhitelist::Load()` ([`engine/pure_server.cpp:66-137`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/pure_server.cpp#L66-L137)) and `SV_Pure_f` ([`engine/sv_main.cpp:154-162`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/sv_main.cpp#L154-L162)):
+
+- `sv_pure 0` loads `cfg/pure_server_minimal.txt` only (`pure_server.cpp:86-96`).
+- **`sv_pure 1`** loads `cfg/pure_server_full.txt` (`line 101`, which enforces `trusted_source` across stock `models/`, `materials/`, `particles/`) **followed by** `cfg/pure_server_whitelist.txt` (`line 115`, where Valve's server-side Casual whitelist carves out paths such as `materials/console/...`), plus hardcoded exceptions (`line 136, 257-263`) and optional per-map whitelists (`sv_main.cpp:2362-2376`).
+- `sv_pure 2` loads `cfg/pure_server_full.txt` only.
+
+`casual-pre-loader` and this pack combine four well-defined Source Engine mechanisms cleanly under `sv_pure 1`:
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │                     sv_pure 1 Asset Pipeline (Wine-Free)                     │
 ├───────────────────────────────┬──────────────────────────────────────────────┤
-│ Asset Class                   │ Mechanism Used                               │
+│ Asset Class                   │ Engine Mechanism Used                        │
 ├───────────────────────────────┼──────────────────────────────────────────────┤
 │ Models (.mdl/.phy) + Model    │ Relocated into whitelisted materials/console/│
 │ VMTs/VTFs (Packs 1, 2, 6)     │ via mdl_relocate.py (or authored directly in │
 │                               │ console/ for Pack 6). 0 QuickPrecache!       │
 ├───────────────────────────────┼──────────────────────────────────────────────┤
-│ World, Prop, Skybox, Effect   │ Preloaded into CMaterialSystem's dictionary  │
-│ & Water VMTs/VTFs (Packs 2,4) │ BEFORE joining Casual via VGUI ImagePanels   │
-│                               │ in vguipreload_generated.res.                │
+│ World, Prop, Skybox, Effect   │ Preloaded into CMaterialSystem::m_MaterialDict│
+│ & Water VMTs/VTFs (Packs 2,4) │ on the main menu BEFORE connecting via VGUI  │
+│                               │ ImagePanels in vguipreload_generated.res.    │
 ├───────────────────────────────┼──────────────────────────────────────────────┤
 │ Particles (.pcf) (Pack 3)     │ Patched IN-PLACE inside tf2_misc_*.vpk       │
 │                               │ (requires len(patched) <= len(original) via  │
 │                               │ DMX reachability garbage collection).        │
 ├───────────────────────────────┼──────────────────────────────────────────────┤
 │ HUD (.res / animations)       │ Pure VGUI2 resource overrides in tf/custom/  │
-│ (Pack 5)                      │ — natively allowed even on sv_pure 2!        │
+│ (Packages 5a & 5b)            │ — natively allowed even on sv_pure 2!        │
 └───────────────────────────────┴──────────────────────────────────────────────┘
 ```
 
-### Four Crucial `casual-pre-loader` & Source Filesystem Mechanics
+### Four Crucial Source Filesystem & Material-Cache Mechanics
 
-1. **`materials/console/` Relocation & Zero-Waste Material Probing**:
-   - `pure_server_minimal.txt` allows custom files under `materials/console/` (originally intended for menu backgrounds, `engine/sys_getmodes.cpp:700`).
-   - `casual-pre-loader`'s `mdl_relocate.py` rewrites each custom `.mdl`'s `cdtextures` / material names to point into `console/...` whenever the matching `.vmt` is co-packaged alongside the `.mdl`.
-   - Our `mdl_relocate.py` enhancement also strips any redundant `cdtextures[0]` prefix from relocated material names so `CStudioRender` hits on probe `#0` instead of failing on doubled paths like `console/models/foo/console/models/foo/bar.vmt`.
-2. **VGUI Preload Deduplication, Deferred QuestMap Loading & Pruning (`vgui_preload.py`)**:
-   - Once a material is loaded into `CMaterialSystem` on the main menu (before connecting to a `sv_pure 1` server), `sv_pure 1` does not evict already-cached materials. `casual-pre-loader` triggers this by generating `ImagePanel` entries in `resource/ui/vguipreload_generated.res`.
-   - **50% deduplication**: `CMaterialSystem::FindMaterial()` calls `Q_StripExtension()` (`materialsystem/cmaterialsystem.cpp:2758`), so `.vmt` and `.vtf` resolve to the exact same `IMaterial`. Indexing only `.vmt` files (plus `skybox/*.vtf`, whose stock `.vmt` lives in `tf2_misc_dir.vpk`) cuts `vguipreload_generated.res` entries in half with zero loss in coverage.
-   - **Deferred loading via `QuestMapPanel.res`**: `casual-pre-loader`'s startup `map itemtest; disconnect` invokes `SV_SpawnServer`, which unconditionally runs `materials->ReloadMaterials(NULL)` in TF2. Deferring `#base "../vguipreload_generated.res"` onto `resource/ui/econ/questmappanel.res` and toggling `show_quest_log` twice *after* `disconnect` prevents Source from loading thousands of VMTs twice (`~1.6 s` faster startup).
-   - **Seasonal & missing-VTF pruning**: `_compute_skippable_materials()` drops BSP-only VMTs used exclusively by Halloween/Smissmas/MvM/VSH/Arena maps and skips any VMT whose `$basetexture` does not exist outside a `.bsp`, keeping preload lean and error-free.
-   - **`info.vdf` `"ui_version" "3"`**: Without `info.vdf`, `CheckCustomModSearchPaths()` (`game/client/tf/vgui/vgui_rootpanel_tf.cpp:24-56`) removes `_casual_preloader_dir.vpk` from `custom_mod` at startup (`~110 ms` penalty on Linux). Writing a 4-line `info.vdf` skips `RemoveSearchPath`.
-   - **Measured Startup & Load-Time Speedup (`tf2bench loadtime`)**: Combining the `casual-pre-loader` fork changes above with custom module cleanup cut total TF2 startup time with preloader active from **`24.62 s` → `13.67 s` (`-10.95 s` / `-44.5%`)**, and cold map load from **`2.26 s` → `1.84 s`** (`-18.6%`).
-3. **Why Custom VPKs Override Community Map `.bsp` Pakfiles**:
-   - When a map loads, Source mounts the BSP's embedded `LUMP_PAKFILE` ZIP archive using `m_SearchPaths.AddToTail()` (`filesystem/basefilesystem.cpp:932`).
-   - Because `LUMP_PAKFILE` sits at the **tail** of the `GAME` search path while `tf/custom/*.vpk` sits near the **head**, files placed in our custom VPK override BSP-packed textures, models, and water materials across every modern Casual map (`koth_suijin`, `pl_embargo`, `pl_patagonia`, `pl_citadel`, `pl_pier`, etc.).
+1. **`materials/console/` Relocation**:
+   - `materials/console/` exists for menu backgrounds (`ComputeStartupGraphicName()`, [`engine/sys_getmodes.cpp:697-710`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/sys_getmodes.cpp#L697-L710)) and is carved out by Valve's `sv_pure 1` whitelist.
+   - `casual-pre-loader`'s `mdl_relocate.py` rewrites each custom `.mdl`'s `cdtextures` / material names into `console/...` whenever the matching `.vmt` is co-packaged alongside the `.mdl` (stripping redundant `cdtextures[0]` prefixes so `CStudioRender` hits on probe `#0`).
+2. **How VGUI Preloading Survives `sv_pure 1` *and* Overrides BSP `LUMP_PAKFILE`s**:
+   - **Important nuance on `sv_pure 1` eviction**: Source *does* have a whitelist-change eviction pipeline: `CBaseFileSystem::RegisterFileWhitelist()` ([`filesystem/basefilesystem.cpp:3583-3613`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/filesystem/basefilesystem.cpp#L3583-L3613)) → `CFileTracker2::GetFilesToUnloadForWhitelistChange()` ([`filesystem/filetracker.cpp:349-404`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/filesystem/filetracker.cpp#L349-L404)) → `CL_FullyConnected()` / `CL_ReloadFilesInList()` ([`engine/cl_main.cpp:167-190, 1064-1069`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/cl_main.cpp#L1064-L1069)) → `CMaterialSystem::ReloadFilesInList()` ([`materialsystem/cmaterialsystem.cpp:4238-4268`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/materialsystem/cmaterialsystem.cpp#L4238-L4268)). Preloaded VGUI materials survive because `vgui/../` relative paths trigger path-normalization mismatches against `FileListToUnloadForWhitelistChange::GetFixedName()` ([`filesystem/filetracker.cpp:339-344`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/filesystem/filetracker.cpp#L339-L344), which omits `V_RemoveDotSlashes()`) and/or `IsPrecached()` checks ([`materialsystem/cmaterial.cpp:2133-2145`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/materialsystem/cmaterial.cpp#L2133-L2145)).
+   - **How preloaded custom VPKs beat BSP `LUMP_PAKFILE` textures**: When a map loads, Source mounts its embedded `LUMP_PAKFILE` ZIP via `CBaseFileSystem::AddMapPackFile()` ([`filesystem/basefilesystem.cpp:1208-1237`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/filesystem/basefilesystem.cpp#L1208-L1237)) — and both engine callers ([`engine/sv_main.cpp:2578`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/sv_main.cpp#L2578) and [`engine/modelloader.cpp:3587`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/modelloader.cpp#L3587)) pass **`PATH_ADD_TO_HEAD`**, placing `LUMP_PAKFILE` at index `0` of `GAME`! The reason our Package 4 Pass C / Package 2 BSP overrides beat the BSP's embedded files anyway is **`CMaterialSystem::FindMaterialEx()`** ([`materialsystem/cmaterialsystem.cpp:2779-2801`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/materialsystem/cmaterialsystem.cpp#L2779-L2801)):
+     ```cpp
+     // materialsystem/cmaterialsystem.cpp:2791-2801
+     Q_StripExtension( pFixedNameTemp, pTemp, nLen );
+     ...
+     IMaterialInternal *pExistingMaterial = m_MaterialDict.FindMaterial( pTemp, false );
+     if ( pExistingMaterial )
+         return pExistingMaterial->GetQueueFriendlyVersion();
+     ```
+     Because `vguipreload_generated.res` loads those materials into `m_MaterialDict` **before** any `.bsp` is mounted, `FindMaterialEx()` returns the already-cached custom `IMaterial` without ever touching the BSP's `LUMP_PAKFILE`!
+3. **50% VGUI Preload Deduplication & Deferred `QuestMapPanel` Loading**:
+   - Because `FindMaterialEx()` calls `Q_StripExtension()` at [`cmaterialsystem.cpp:2791`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/materialsystem/cmaterialsystem.cpp#L2791), `.vmt` and `.vtf` resolve to the exact same `IMaterial`; emitting one `ImagePanel` per `.vmt` (`+ skybox/*.vtf`) cuts preload entries in half.
+   - Deferring `#base "../vguipreload_generated.res"` onto `resource/ui/econ/questmappanel.res` (triggered after `map itemtest; disconnect`) avoids reloading thousands of preloaded materials if `Map_CheckForHDR()` → `EnableHDR()` ([`engine/modelloader.cpp:930-987, 1016-1053`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/modelloader.cpp#L930-L987)) detects an HDR state transition and calls `UpdateMaterialSystemConfig()` → `CMaterialSystem::UpdateConfig()` → `ReloadMaterials()` ([`materialsystem/cmaterialsystem.cpp:2509-2515`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/materialsystem/cmaterialsystem.cpp#L2509-L2515)).
+4. **`info.vdf` `"ui_version" "3"`**:
+   - Without a matching `info.vdf`, `CheckCustomModSearchPaths()` ([`game/client/tf/vgui/vgui_rootpanel_tf.cpp:24-67`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/tf/vgui/vgui_rootpanel_tf.cpp#L24-L67); `tf_ui_version` was `"1"` in 2020 `tf2_src` and `"3"` in live TF2) removes the custom VPK from `custom_mod` at startup. Including a 4-line `info.vdf` skips `RemoveSearchPath` (`lines 48-55`).
+   - Combined with our `casual-pre-loader` fork cleanup, startup time with preloader active dropped from **`24.62 s → 13.67 s` (`-44.5%`)**, and cold map load from **`2.26 s → 1.84 s` (`-18.6%`)**.
 
 ---
 
@@ -101,79 +127,68 @@ Valve Casual servers run `sv_pure 1` with `pure_server_minimal.txt` (`engine/pur
 
 **Target**: `tf2fps_01_nohats_ultra` — `10,966` null MDLs (`179` festivizers, `109` gibs) + `2,465` zero-solid PHYs; preserves `9` gameplay wearables + `56` Scout/Demo shoe-hiding cosmetics.
 
+**Isolated Impact vs. Vanilla `mastercomfig 9.100.1 low` (`sbmrk24.dem`, 2-pass)**:
+- **Avg FPS**: `545.28 →` **`600.19 FPS`** (**`+54.90 FPS` / `+10.1%`**)
+- **1% Low / 0.1% Low**: `270.8 →` **`310.3 FPS`** (**`+14.6%`**) / `215.2 →` **`240.7 FPS`** (**`+11.8%`**)
+- **VPROF CPU cuts**: `CEngine::Frame` `1.643 → 1.496 ms/f` (`-0.147 ms/f`), `C_BaseAnimating::DrawModel` `0.265 → 0.200 ms/f` (`-24.4%`), `SetupBones` `0.379 → 0.329 ms/f` (`-13.2%`), `Client SimulateEntities` `0.129 → 0.111 ms/f` (`-13.8%`), `CClientShadowMgr::PreRender` `0.051 → 0.041 ms/f` (`-18.0%`), `CClientLeafSystem::PreRender` `0.062 → 0.053 ms/f` (`-14.2%`).
+
 ### Why Standard "No-Hats" Packs Leave FPS on the Table
 
-In TF2, every equipped hat, badge, misc, festivizer, and gib is a separate client entity (`C_TFWearable` / `C_BaseAnimating`) parented to a player with `EF_BONEMERGE`. Even if a naive no-hats mod blanks out a cosmetic's triangles, Source **still** executes:
-
-1. **`CBoneMergeCache::UpdateCache()`** (`game/client/bone_merge_cache.cpp:40-95`): matches every bone name in the cosmetic against the parent player via `Studio_BoneIndexByName()` (`line 83`) and flags those bones with `BONE_USED_BY_BONE_MERGE`, forcing the player to evaluate extra bones every frame.
-2. **`C_BaseAnimating::SetupBones()`** (`game/client/c_baseanimating.cpp:2918`): allocates pose arrays, runs `StandardBlendingRules()`, `MaintainSequenceTransitions()`, and `BuildTransformations()`.
-3. **Shadow registration & VPhysics collision solids** (for dropped hats/gibs).
+Every equipped hat, badge, misc, festivizer, and gib is a separate client entity (`C_TFWearable` / `C_BaseAnimating`) parented to a player with `EF_BONEMERGE`. If a naive no-hats mod merely blanks out a cosmetic's triangles, Source **still** executes:
+1. `CBoneMergeCache::UpdateCache()` ([`game/client/bone_merge_cache.cpp:40-118`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/bone_merge_cache.cpp#L40-L118)): looks up every cosmetic bone on the parent via `Studio_BoneIndexByName()` (`line 83`), builds `m_MergedBones`, and computes `m_nFollowBoneSetupMask` (`BONE_USED_BY_BONE_MERGE` at `line 80`, or escalates to `BONE_USED_BY_ANYTHING` at `lines 95-97` if any matched parent bone lacks that flag!), forcing `MergeMatchingBones()` (`lines 125-183`) to call `m_pFollow->SetupBones()` with an expanded bone mask!
+2. Full `C_BaseAnimating::SetupBones()`, `StandardBlendingRules()`, and `MaintainSequenceTransitions()`.
+3. Render-bounds bloating in `CClientLeafSystem`, shadow tracking, and VPhysics convex collision loads.
 
 ### Anatomy of the Ultra 0-BP Null MDL (`build_ultra_zero_bp_template`)
 
-Instead of shipping empty meshes, `build_pack.py` constructs a single minimal binary `studiohdr_t` template and stamps each cosmetic's original checksum (`buf[8:12]`) and internal model name (`buf[12:76]`) into it:
+`build_pack.py` constructs a minimal binary `studiohdr_t` template ([`public/studio.h:2062-2235`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/public/studio.h#L2062-L2235)) and stamps each cosmetic's original checksum (`buf[8:12]`) and internal model name (`buf[12:76]`):
 
-| Binary Struct & Offset | Patched Value | Engine Effect (`tf2_src`) |
+| Binary Struct & Offset (`public/studio.h`) | Patched Value | Verified Engine Effect (`tf2_src`) |
 |---|---|---|
-| `studiohdr_t::hull_min..view_bbmax` (`+104`, `12f`) | All `0.0` | Collapses `flBloatSize` inside `CalcRenderableWorldSpaceAABB_Fast()` (`game/client/clientleafsystem.cpp:405-427`), directly recovering **`0.020 ms/f`** in `CClientLeafSystem::PreRender` |
-| `studiohdr_t::flags` (`+152`) | `STUDIOHDR_FLAGS_STATIC_PROP \| STUDIOHDR_FLAGS_DO_NOT_CAST_SHADOWS` (`0x00020010`) | `SetupBones()` (`c_baseanimating.cpp:2918-2921`) short-circuits to a single `MatrixCopy(parentTransform, bone[0])`! `modelloader.cpp:2936` disables shadow casting! |
-| `studiohdr_t::numhitboxsets` (`+172`) | `0` | Zero hitbox allocations/queries |
-| `studiohdr_t::numtextures`, `numcdtextures`, `numskinref`, `numskinfamilies`, `numbodyparts` (`+204, +212, +220, +224, +232`) | All `0` | `numbodyparts == 0` early-exits `DrawModelSetup()` (`engine/l_studio.cpp:2387`), `DrawModelShadowSetup()` (`engine/l_studio.cpp:3206`), and `LoadHardwareData()` (`datacache/mdlcache.cpp:1525`) — **zero** meshes, **zero** hardware vertex loads, **zero** material binds |
-| `mstudiobone_t[0]` name string | `"__null__"` | `Studio_BoneIndexByName()` (`bone_merge_cache.cpp:83`) returns `-1` → `m_MergedBones` is **empty**; cosmetic never drags extra bones onto the parent player and unlocks `r_lod 2..6` bone reductions! |
-| `mstudioanimdesc_t` (`+8, +16, +20`) | `fps = 0.0`, `numframes = 1`, `nummovements = 0` | Zero animation advancement |
-| `mstudioseqdesc_t` (`+12, +32, +104`) | `(flags & ~STUDIO_LOOPING) \| STUDIO_SNAP`, zero bboxes & fade times | Kills sequence looping and transition queues |
-| `.phy` file (`ZERO_SOLID_PHY`) | `16` bytes (`<iiii`: `16, 0, 0, 0`) | 0 VPhysics convex solids for gibs/props |
-
-**Solo impact**: In isolated A/B testing on `sbmrk24.dem`, Package 1 alone delivered **`+8.1%` (`+45.4 FPS`, `562.89 → 608.25 FPS`)**.
+| `studiohdr_t::hull_min..view_bbmax` (`+104`, `12f`) + `mstudioseqdesc_t::bbmin..bbmax` (`+32`, `6f`) | All `0.0` | Collapses `GetRenderBounds()` ([`c_baseanimating.cpp:4518-4560`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/c_baseanimating.cpp#L4518-L4560)) and `flBloatSize` inside `CalcRenderableWorldSpaceAABB_Fast()` ([`clientleafsystem.cpp:405-433`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/clientleafsystem.cpp#L405-L433)) — cutting `CClientLeafSystem::PreRender` by `-14.2%`. |
+| `studiohdr_t::flags` (`+152`) | `STUDIOHDR_FLAGS_STATIC_PROP \| STUDIOHDR_FLAGS_DO_NOT_CAST_SHADOWS` (`0x00020010`) | `SetupBones()` ([`c_baseanimating.cpp:2918-2921`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/c_baseanimating.cpp#L2918-L2921)) short-circuits straight to `MatrixCopy(parentTransform, GetBoneForWrite(0))`! `modelloader.cpp:2936-2939` flags `MODELFLAG_STUDIOHDR_DO_NOT_CAST_SHADOWS`. |
+| `studiohdr_t::numhitboxsets` (`+172`) | `0` | Zero hitbox allocations/queries. |
+| `numtextures`, `numcdtextures`, `numskinref`, `numskinfamilies`, `numbodyparts` (`+204, +212, +220, +224, +232`) | All `0` | `numbodyparts == 0` early-exits `DrawModelSetup()` ([`l_studio.cpp:2387`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/l_studio.cpp#L2387)), `DrawModelShadowSetup()` ([`l_studio.cpp:3206`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/l_studio.cpp#L3206)), and `LoadHardwareData()` ([`mdlcache.cpp:1524-1529`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/datacache/mdlcache.cpp#L1524-L1529)) — zero meshes, zero hardware vertex uploads, zero material binds. |
+| `mstudiobone_t[0]` name | `"__null__"` | `Studio_BoneIndexByName()` ([`bone_merge_cache.cpp:83`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/bone_merge_cache.cpp#L83)) returns `-1` → `m_MergedBones` is empty → `m_nFollowBoneSetupMask = 0` (`line 106`) → `MergeMatchingBones()` early-returns at `lines 130-131` without touching parent bones! |
+| `mstudioanimdesc_t` (`+8, +16, +20`) | `fps=0.0`, `numframes=1`, `nummovements=0` | Zero animation advancement. |
+| `mstudioseqdesc_t` (`+12, +104`) | `(flags & ~STUDIO_LOOPING) \| STUDIO_SNAP`, `fadein=fadeout=0` | Kills sequence looping (`studio.h:2972`) and transition queues (`studio.h:2973`). |
+| `.phy` (`ZERO_SOLID_PHY`) | `16` bytes (`<iiii`: `16, 0, 0, 0`) | `header.solidCount == 0` skips `VCollideLoad()` in `CMDLCache::ProcessDataIntoCache()` ([`mdlcache.cpp:3005-3016`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/datacache/mdlcache.cpp#L3005-L3016), [`phyfile.h:14-21`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/public/phyfile.h#L14-L21)). |
 
 ### Fair-Play & Wine-Free Safeguards
-
-- **Gameplay Wearables (`GAMEPLAY_WEARABLE_WHITELIST`, `9` MDLs)**: Never nulled—enemies wearing the Razorback, Darwin's Danger Shield, Cozy Camper, Booties, Bootlegger, or Mantreads remain immediately readable.
-- **No Missing Merc Feet + Disguised-Spy Tell (`extract_shoe_hiding_mdls`, `56` MDLs)**: When a Scout or Demoman equips shoe cosmetics, TF2 sets `player_bodygroups` `shoes_socks = 1` or `shoes = 1` on the player model (hiding stock feet so the cosmetic renders in their place). If you blindly null those cosmetics, real Scouts and Demos lose their feet—destroying the classic disguised-Spy missing-feet giveaway. `build_pack.py` parses `tf/scripts/items/items_game.txt`, collects all `56` MDLs that hide `shoes_socks` or `shoes`, and excludes them from Package 1 (instead routing them into Package 2 for safe animation/flex/IK stripping).
-- **Wine-Free Gibs**: `models/bots/gibs/` is excluded because `casual-pre-loader` flags paths matching `"bots"` for QuickPrecache (`studiomdl.exe` under Wine).
+- **Gameplay Wearables (`GAMEPLAY_WEARABLE_WHITELIST`, `9` MDLs)**: Razorback, Darwin's Danger Shield, Cozy Camper, Booties, Bootlegger, and Mantreads are never nulled.
+- **No Missing Merc Feet + Disguised-Spy Tell (`extract_shoe_hiding_mdls`, `56` MDLs)**: Parses `tf/scripts/items/items_game.txt` to preserve every Scout/Demo cosmetic setting `player_bodygroups` `shoes_socks = 1` or `shoes = 1` (routing them to Package 2 for safe animation stripping instead), so real mercs keep their feet while vanilla TF2's disguised-Spy missing-feet giveaway still works.
+- **Wine-Free Gibs**: Excludes `models/bots/gibs/` so `casual-pre-loader` never invokes QuickPrecache (`studiomdl.exe` under Wine).
 
 ---
 
-## 4. Package 2: Player/Weapon MDLs, Bodygroup Locks, `$no_draw` & Cheap Water
+## 4. Package 2: Player/Weapon MDLs, Bodygroup Locks, VMT Stripping, `$no_draw` & Cheap Water
 
-**Target**: `tf2fps_02_players_weapons_materials` — `726` patched MDLs + `1,524` VMTs (`223` player bodies keeping `spy_invis`, `57` `$no_draw` overrides, `47` BSP cheap water VMTs).
+**Target**: `tf2fps_02_players_weapons_materials` — `726` patched MDLs + `1,537` VMTs (`223` player bodies keeping `spy_invis` & ÜberCharge Fresnel flashing, `57` `$no_draw` overrides, `67` stock + BSP `$forcecheap 1` water VMTs).
 
-> **Why MDLs and VMTs are co-packaged in Package 2**: `casual-pre-loader`'s `mdl_relocate.py` only rewrites a `.mdl`'s material directory into `materials/console/` if the corresponding `.vmt` files exist in the staging tree. Keeping player/weapon/buildable MDLs together with their stripped VMTs guarantees every relocated model binds its stripped material natively under `sv_pure 1`.
+**Isolated Impact vs. Vanilla `mastercomfig 9.100.1 low` (`sbmrk24.dem`, 2-pass)**:
+- **Avg FPS**: `545.28 →` **`603.59 FPS`** (**`+58.31 FPS` / `+10.7%`** — larger than Package 1 solo!)
+- **1% Low / 0.1% Low**: `270.8 →` **`307.3 FPS`** (**`+13.5%`**) / `215.2 →` **`236.8 FPS`** (**`+10.0%`**)
+- **VPROF CPU cuts**: `SetupBones` `0.379 → 0.273 ms/f` (**`-28.0%`**), `MaintainSequenceTransitions` `0.0356 → 0.0011 ms/f` (**`-96.9%`**!), `StandardBlendingRules` `0.230 → 0.169 ms/f` (**`-26.4%`**), `BuildTransformations` `0.122 → 0.089 ms/f` (`-27.0%`), `C_BaseAnimating::DrawModel` `0.265 → 0.187 ms/f` (**`-29.2%`**).
 
-### 4.1 Binary MDL Optimization (`patch_player_weapon_mdl`)
+> **Why MDLs and VMTs are co-packaged**: `casual-pre-loader`'s `mdl_relocate.py` only relocates a `.mdl`'s material directory into `materials/console/` when matching `.vmt` files exist alongside it in the staging tree.
 
-Applied across all player rigs, `models/workshop/player/animations/*`, weapons, buildables, and the `65` preserved gameplay/shoe wearables:
+### 4.1 Every Binary MDL Sub-Optimization — Measured Individually (`sbmrk24.dem`)
 
-1. **Zero Facial Flexes (`6,540` cleared)**: Zeroes `numflexdesc` (`+260`), `numflexcontrollers` (`+268`), `numflexrules` (`+276`), and `nummouths` (`+292`), eliminating CPU morph-target evaluation on every merc face.
-2. **Zero Jiggle & Procedural Bones (`108` jiggle + `12` procedural cleared)**: Clears `BONE_ALWAYS_PROCEDURAL` (`0x00000004`) and zeroes `proctype`/`procindex` (`mstudiobone_t + 160`), bypassing `CalcProceduralBone()` (`public/bone_setup.cpp:4943`) for spring-physics coat tails, straps, and weapon attachments.
-3. **Zero Player IK Chains (`184` cleared — Eliminates Foot-Ground BSP Raycasts)**: Zeroes `studiohdr_t::numikchains` (`+284`) on player/animation MDLs. In `game/client/c_baseanimating.cpp:2937-2986`:
-   ```cpp
-   if ( !m_pIk && hdr->numikchains() > 0 && !(m_EntClientFlags & ENTCLIENTFLAG_DONTUSEIK) )
-       m_pIk = new CIKContext;
-   ```
-   When `m_pIk` is allocated, `CalculateIKLocks()` (`c_baseanimating.cpp:2428-2510`) executes **up to 3 `enginetrace->TraceRay()` BSP ground raycasts per foot target per player every frame**! With `numikchains == 0`, `m_pIk` stays `NULL` permanently—eliminating both IK solving and per-frame foot raycasts.
-4. **`STUDIO_SNAP` on All `11,023` Sequences (Killing `MaintainSequenceTransitions`, `-0.0205 ms/f`)**:
-   - Every `mstudioseqdesc_t` gets `flags |= STUDIO_SNAP` (`0x0002`, `public/studio.h:2973`), plus `fadeintime = 0.0`, `fadeouttime = 0.0`, `numikrules = 0`, `numiklocks = 0`.
-   - Look at `CSequenceTransitioner::CheckForSequenceChange()` (`game/shared/sequence_Transitioner.cpp:43-47`):
-     ```cpp
-     if ((seqdesc.flags & STUDIO_SNAP) || !bInterpolate )
-     {
-         // remove all entries
-         m_animationQueue.RemoveAll();
-     }
-     ```
-   - Without `STUDIO_SNAP`, every time a player switches between running, jumping, reloading, and shooting, `MaintainSequenceTransitions()` (`c_baseanimating.cpp:1852-1868`) keeps older sequences in `m_animationQueue` and calls `boneSetup.AccumulatePose()` multiple extra times per player per frame. Setting `STUDIO_SNAP` flushes the queue immediately (recovering **`0.0205 ms/f`** on `sbmrk24.dem`) so each merc blends only its active sequence.
-5. **Dead Bone Bitmask Trimming (`95` bones cleared — `StandardBlendingRules` `-7.4%`)**:
-   - On `C_BaseAnimating::SetupBones()` (`c_baseanimating.cpp:2911`), Source accumulates `boneMask |= m_iPrevBoneMask`. Even at `r_lod 6`, attached `c_model` weapons request `BONE_USED_BY_BONE_MERGE` (`0x40000`) and drag `10–15` unused prop/medal/taunt bones per merc into the blend mask (`1,000+` wasted bone blends/frame in 100p).
-   - For the 9 base merc MDLs, `build_pack.py` strips `BONE_USED_BY_ATTACHMENT | BONE_USED_BY_BONE_MERGE` from verified-dead bones (`prop_bone*`, `medal_bone*`, `mvm*`, `taunt_effect*`, `bip_dogtag_*`, `prp_helmet*`, `prp_grenade_*`, `prp_legpouch*`, `bip_jacketcollar_*`) **only when** neither `BONE_USED_BY_VERTEX_LOD6` nor `BONE_USED_BY_HITBOX` is set—cutting 100-player `StandardBlendingRules` by **`-7.4%`** (`0.350 → 0.324 ms/f`).
-   - **Safety invariant**: `joint_hose*`, `joint_lever`, and `effect_hand_*` are explicitly *not* stripped—removing `medic.mdl`'s hose bones causes Medigun hose vertices to stretch across the map.
-6. **`STUDIOHDR_FLAGS_DO_NOT_CAST_SHADOWS`**: OR'd into `studiohdr_t::flags` (`+152`), propagating to `MODELFLAG_STUDIOHDR_DO_NOT_CAST_SHADOWS` (`engine/modelloader.cpp:2936`) so `CClientShadowMgr` skips shadow creation for patched models.
+Rather than lumping six binary edits together and guessing which ones actually work, we tested **each binary MDL patch completely in isolation** against vanilla `mastercomfig 9.100.1 low` (`545.28 FPS`):
+
+| Isolated Patch (`build_pack.py`) | Solo FPS | Delta vs Base | Exact `tf2_src` Hot Path |
+|---|---:|---:|---|
+| **`STUDIO_SNAP` + 0 fade/IK rules** (`11,023` seqs) | **`571.42`** | **`+26.14 (+4.8%)`** | `CSequenceTransitioner::CheckForSequenceChange()` ([`sequence_Transitioner.cpp:43-47`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/shared/sequence_Transitioner.cpp#L43-L47)) immediately calls `m_animationQueue.RemoveAll()` when `seqdesc.flags & STUDIO_SNAP`, slashing `MaintainSequenceTransitions()` ([`c_baseanimating.cpp:1852-1868`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/c_baseanimating.cpp#L1852-L1868)) from `0.0356 → 0.0011 ms/f` (**`-96.9%`**)! |
+| **Stripped Model/Player VMTs** (`1,413` VMTs) | **`564.42`** | **`+19.14 (+3.5%)`** | Strips synchronous main-thread `CallBindProxy()` calls ([`cmatqueuedrendercontext.cpp:856`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/materialsystem/cmatqueuedrendercontext.cpp#L856), [`studiorendercontext.cpp:2189-2232, 2295`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/studiorender/studiorendercontext.cpp#L2189-L2232)), prevents `m_SemiStaticCmdsOut` rebuilds (`shadersystem.cpp:1626-1630`), and drops `$lightwarptexture`/`$detail` (neither is disabled by `mat_bumpmap 0` or `mat_phong 0`!). |
+| **Zero Player IK Chains** (`184` cleared) | **`563.51`** | **`+18.22 (+3.3%)`** | Zeroes `studiohdr_t::numikchains` (`+284`). In [`c_baseanimating.cpp:2937-2940`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/c_baseanimating.cpp#L2937-L2940), `m_pIk` stays `NULL` permanently—eliminating `CalculateIKLocks()` ([`c_baseanimating.cpp:2428-2514`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/c_baseanimating.cpp#L2428-L2514)), which otherwise fires **up to 3 `enginetrace->TraceRay()` BSP ground raycasts** (`lines 2482, 2502, 2510`) per foot target per player every frame! |
+| **Zero Flexes + Jiggle/Proc Bones** (`6,540` flexes, `108` jiggle, `12` proc) | **`554.33`** | **`+9.05 (+1.7%)`** | Zeroes `numflexdesc/controllers/rules/mouths` (`+260..292`, early-out in [`c_baseflex.cpp:1199`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/c_baseflex.cpp#L1199) and skips flex lock/copy in [`studiorendercontext.cpp:2297-2310`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/studiorender/studiorendercontext.cpp#L2297-L2310)). Clears `BONE_ALWAYS_PROCEDURAL` (`+160`) and zeroes `proctype`/`procindex` (`+164/+168`), bypassing both `CalcProceduralBone()` ([`bone_setup.cpp:4943`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/public/bone_setup.cpp#L4943)) for non-jiggle procedural bones **and** `CJiggleBones::BuildJiggleTransformations()` ([`c_baseanimating.cpp:1549-1592`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/c_baseanimating.cpp#L1549-L1592) → [`jigglebones.cpp:60`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/public/jigglebones.cpp#L60)) for spring-physics bones. |
+| **Dead Bone Bitmask Trim** (`95` bones across 9 mercs) | **`552.35`** | **`+7.06 (+1.3%)`** | `SetupBones()` accumulates `boneMask |= m_iPrevBoneMask` ([`c_baseanimating.cpp:2911`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/c_baseanimating.cpp#L2911)), so `c_model` weapons drag `10–15` dead prop/medal/taunt bones per merc into `StandardBlendingRules()` and `BuildTransformations()` ([`c_baseanimating.cpp:1522`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/c_baseanimating.cpp#L1522)). Clearing `BONE_USED_BY_ATTACHMENT \| BONE_USED_BY_BONE_MERGE` on verified-dead prefixes (never touching hitboxes, LOD6 vertices, or Medic's `joint_hose*`/`joint_lever`/`effect_hand_*`!) recovers `+7.1 FPS` even at 24p. |
+| **`STUDIOHDR_FLAGS_DO_NOT_CAST_SHADOWS`** solo | `544.56` | `-0.72` *(noise solo)* | Propagates to `MODELFLAG_STUDIOHDR_DO_NOT_CAST_SHADOWS` ([`modelloader.cpp:2936-2939`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/modelloader.cpp#L2936-L2939)). Flat when `r_shadows 1` (blobby shadows still run), but combined with Package 1 + `r_shadows 0`, trims `CClientShadowMgr::PreRender` further from `0.0305 → 0.0249 ms/f`. |
+| **`$no_draw 1` Effects/Overlays** (`57` VMTs) | `545.13` | `-0.15` *(clarity)* | Pure competitive clarity + eliminates per-frame `UpdateRefractTexture()` spikes when burning/jarated/ubered; `0.0%` cost. |
 
 ### 4.2 The Dual Bodygroup Lock (`sznameindex + 1` + `base` Bit-Shift)
 
-When Package 1 nulls a head/hat/headphones/dogtags/backpack/grenades cosmetic, TF2's wearable code still tries to hide the player's stock head or hat (e.g. Pyro's gas-mask head disappears when wearing a nulled Pyro head replacement!). Why did a naive `base` shift fail, and how does the dual lock solve it?
-
-Look at `game/shared/animation.cpp:868-935` and `game/shared/tf/tf_player_shared.cpp:13000`:
+When Package 1 nulls a head/hat/headphones/dogtags/backpack/grenades cosmetic, TF2's client-side wearable code still tries to hide the merc's stock head/hat (turning Pyro headless!). Look at [`game/shared/animation.cpp:868-884, 917-933`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/shared/animation.cpp#L868-L884), [`game/shared/tf/tf_player_shared.cpp:13000-13016`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/shared/tf/tf_player_shared.cpp#L13000-L13016), and the live wearable update path **`CEconWearable::UpdateWearableBodyGroups()`** ([`game/shared/econ/econ_wearable.cpp:290-323`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/shared/econ/econ_wearable.cpp#L290-L323)) → **`CEconEntity::UpdateBodygroups()`** ([`game/shared/econ/econ_entity.cpp:1988-2045`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/shared/econ/econ_entity.cpp#L1988-L2045)):
 
 ```cpp
 // game/shared/animation.cpp:868-884
@@ -184,105 +199,90 @@ void SetBodygroup( CStudioHdr *pstudiohdr, int& body, int iGroup, int iValue ) {
 }
 ```
 
-1. **Why shifting `base` alone wasn't enough**: `CTFPlayerShared::RecalculatePlayerBodygroups()` (`tf_player_shared.cpp:13000`) and `CTFWearable` (`econ_wearable.cpp:250`, `econ_entity.cpp:2013`) run **client-side**! They call `FindBodygroupByName("head")` (`animation.cpp:917`), get the group index, and pass it to `SetBodygroup()`, which multiplies `1 * pbodypart->base` using our *shifted* `base` and writes it right back into `m_nBody`, hiding Pyro's head anyway!
-2. **Why you can't just zero `nummodels`**: Changing `nummodels` breaks the 1:1 structural match between `.mdl` and Valve's `.dx90.vtx` vertex index table, corrupting rendering.
-3. **Why you can't overwrite the `"head"` string bytes in place**: In `pyro.mdl`, the compiler deduplicated strings—`mstudiobodyparts_t` `"head"` **shares the exact same 5 bytes** in the string table as `mstudioattachment_t[0]` (`"head"`, used for head attachments/particles)!
+1. **Why shifting `base` alone failed**: Client-side `RecalculatePlayerBodygroups()` and `CEconEntity::UpdateBodygroups()` (`econ_entity.cpp:2013, 2027, 2038`) call `FindBodygroupByName("head")` and pass the index to `SetBodygroup()`, which multiplies `1 * pbodypart->base` using the *shifted* `base` and hides Pyro's head anyway!
+2. **Why you can't touch `nummodels`**: Changing `nummodels` breaks the 1:1 structural match with Valve's `.dx90.vtx`, crashing `studiorender.so`.
+3. **Why you can't overwrite `"head"` bytes in place**: In `pyro.mdl`, the compiler deduplicated strings—bodypart `"head"` shares the exact same 5 bytes in the string table as `mstudioattachment_t[0]` (`"head"`).
 4. **The exact fix (`11` bodygroups locked across the 9 mercs)**:
-   - Advance `mstudiobodyparts_t::sznameindex` by **`+1`** (`"head"` → `"ead"`, `"hat"` → `"at"`, `"headphones"` → `"eadphones"`, etc.) **without mutating a single byte of the string table**. Pyro's `"head"` attachment stays 100% intact, while client-side `FindBodygroupByName("head")` returns `-1`.
-   - Simultaneously shift `mstudiobodyparts_t::base` to `1 << (24 + k)` (keeping `nummodels` untouched) so any raw server-replicated `m_nBody < 2^24` still evaluates `(body / base) % nummodels == 0` (stock mesh 0!).
-   - **`medic_backpack` and `shoes`/`shoes_socks` are intentionally NOT locked**: leaving `medic_backpack` unlocked lets the Quick-Fix and Vaccinator backpacks hide Medic's stock backpack without clipping; leaving `shoes`/`shoes_socks` unlocked preserves the disguised-Spy missing-feet giveaway.
+   - Advance `mstudiobodyparts_t::sznameindex` by **`+1`** (`"head"` → `"ead"`, `"hat"` → `"at"`, etc.) without touching a single byte of the string table—leaving Pyro's `"head"` attachment intact while making `FindBodygroupByName()` return `-1`.
+   - Simultaneously shift `mstudiobodyparts_t::base` to `1 << (24 + k)` so any raw server-replicated `m_nBody < 2^24` still evaluates `(body / base) % nummodels == 0` (stock mesh 0!).
+   - **`medic_backpack` and `shoes`/`shoes_socks` stay unlocked** so Quick-Fix/Vaccinator backpacks never clip and the disguised-Spy missing-feet giveaway stays intact.
 
-### 4.3 VMT Stripping, `$no_draw 1` vs. `$alpha 0`, and BSP Cheap Water
+### 4.3 VMT Stripping, Working ÜberCharge Flashing, `$no_draw 1` & Cheap Water
 
-- **Player & Model VMT Stripping (`+36.7 FPS` / `+6.5%` solo)**: Strips `$phong*`, `$bumpmap`, `$envmap*`, `$rimlight*`, `$lightwarptexture`, `$detail*`, `$sheenpassenabled`, and unnecessary `Proxies` blocks. In Source, material proxies run synchronously on the main thread before every drawcall and invalidate queued material binds; stripping them alone jumped `sbmrk24.dem` from `562.89 → 599.56 FPS` (`exp-18`). On all `223` third-person player body VMTs, `strip_player_body_vmt_keep_spy_invis()` strips 5 of 6 proxies while strictly retaining `$cloakPassEnabled` + `spy_invis`.
-- **Why `$no_draw 1` beats `$alpha 0` (57 effect/sprite overrides)**:
-  - Many TF2 full-screen overlays (`imcookin`, `jarate_overlay*`, `bleed_overlay*`, `gas_overlay*`, `invuln_overlay_*`, `stealth_overlay*`, `dodge_overlay`, `milk_screen`, `water_warp*`) use the `Refract` shader, which forces a full **2560×1440 framebuffer copy (`UpdateRefractTexture`)** every frame they are active!
-  - If you replace them with `UnlitGeneric` + `$alpha 0`, `CRender::ViewDrawFade()` (`engine/gl_rmain.cpp:936`) overrides material alpha via `pFadeMaterial->AlphaModulate(...)`, turning your screen solid white!
-  - Setting **`$no_draw 1`** sets `MATERIAL_VAR_NO_DRAW`. Inside `CMaterial::DrawElements()` (`materialsystem/cmaterial.cpp:3065-3069`):
+- **Why Stripping Model VMTs Gains `+19.1 FPS` (`+3.5%`) Solo Even With `mat_bumpmap 0; mat_phong 0`**:
+  1. **Synchronous proxy elimination**: Every `CMatQueuedRenderContext::Bind()` ([`materialsystem/cmatqueuedrendercontext.cpp:856`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/materialsystem/cmatqueuedrendercontext.cpp#L856)) and `CStudioRenderContext::DrawModel()` ([`studiorender/studiorendercontext.cpp:2295`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/studiorender/studiorendercontext.cpp#L2295)) runs material proxies **synchronously on the main thread**, queuing individual `CMaterialVar::Set*Value` calls ([`cmaterialvar.cpp:593-605`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/materialsystem/cmaterialvar.cpp#L593-L605)) and setting `m_bMaterialVarsChanged = true` ([`shadersystem.cpp:1626-1630`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/materialsystem/shadersystem.cpp#L1626-L1630)), which forces the render thread to rebuild `m_SemiStaticCmdsOut` every draw!
+  2. **`$lightwarptexture` & `$detail` ignore `mat_bumpmap 0` / `mat_phong 0`**: In [`materialsystem/stdshaders/vertexlitgeneric_dx9_helper.cpp:336, 385, 670`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/materialsystem/stdshaders/vertexlitgeneric_dx9_helper.cpp#L336-L385), `$lightwarptexture` sets `bHasDiffuseWarp = true` regardless of `UseBumpmapping()` or `UsePhong()`, forcing models onto the heavier `vertexlit_and_unlit_generic_bump_*` shader with extra sampler binds and tangent spaces! Stripping `$lightwarptexture` + `$detail` + `$bumpmap` drops normal player/weapon models onto the leaner `vertexlit_and_unlit_generic_*` path.
+  3. **Stack v11 Fix — Preserving ÜberCharge Fade-Out Flashing on Stock `*_invun*.vmt`s**: On normal player bodies, we keep only `$cloakPassEnabled 1` + `spy_invis` (`CSpyInvisProxy`, [`c_tf_player.cpp:1938-2012`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/tf/c_tf_player.cpp#L1938-L2012)). On all `54` player ÜberCharge VMTs (`*_invun*.vmt`), `strip_player_invun_vmt_keep_flash()` strips `$bumpmap`, `$envmap*`, `$phong*`, `$rimlight*`, and the 70 Hz `AnimatedTexture` proxy while **retaining `$lightwarptexture` + `InvulnLevel` (`CProxyInvulnLevel`, [`c_tf_player.cpp:2018-2066`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/tf/c_tf_player.cpp#L2018-L2066))** so `SELFILLUMFRESNEL` (`vertexlitgeneric_dx9_helper.cpp:670, 694`) actually flashes fading Übers even under `mat_bumpmap 0; mat_phong 0`!
+- **Why `$no_draw 1` Beats `$alpha 0` (`57` effect/sprite overrides)**:
+  - Stock full-screen overlays (`imcookin`, `jarate_overlay*`, `bleed_overlay*`, `gas_overlay*`, `invuln_overlay_*`, `stealth_overlay*`, `dodge_overlay`, `milk_screen`, `water_warp*`) use the `Refract` shader (`MATERIAL_VAR2_NEEDS_POWER_OF_TWO_FRAME_BUFFER_TEXTURE`, [`refract_dx9_helper.cpp:59`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/materialsystem/stdshaders/refract_dx9_helper.cpp#L59)), triggering `UpdateRefractTexture()` inside `CViewRender::PerformScreenOverlay()` ([`game/client/viewrender.cpp:1203-1206`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/viewrender.cpp#L1203-L1206)) every frame they are active.
+  - Replacing them with `UnlitGeneric` + `$alpha 0` fails because `CRender::ViewDrawFade()` ([`engine/gl_rmain.cpp:923-940`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/gl_rmain.cpp#L923-L940), `line 936`) calls `pFadeMaterial->AlphaModulate(...)`, turning your screen solid white!
+  - Setting **`$no_draw 1`** (`MATERIAL_VAR_NO_DRAW`) short-circuits **`CMaterial::DrawMesh()`** ([`materialsystem/cmaterial.cpp:3053-3075`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/materialsystem/cmaterial.cpp#L3053-L3075)):
     ```cpp
+    // materialsystem/cmaterial.cpp:3065-3069
     if ((GetMaterialVarFlags() & MATERIAL_VAR_NO_DRAW) == 0)
     {
+        const char *pName = m_pShader->GetName();
         ShaderSystem()->DrawElements( ... );
     }
     ```
-    Source skips `DrawElements()` entirely—zero refraction copy, zero pixels shaded, immune to `AlphaModulate`. We use this for full-screen status overlays, legacy HL2 muzzleflashes (`effects/muzzleflash1..4`), volumetric doorway cones (`light_cone01`, `spotlight_single*`), blinding lamp halos (`sprites/light_glow03`, `sprites/glow02`), ambient map smoke (`smokelit_nofade*`, `smoke2lit.vmt` — **strictly preserving `effects/smoke/smokelit.vmt`** for Spy `disguise.pcf`), and `pl_embargo`'s 12 decorative particle VMTs (`materials/effects/embargo/*`: casino chips, ocean shore foam, jacuzzi splashes, paint goop).
-- **Stock & BSP `$forcecheap 1` Water (`47` BSP water VMTs)**:
-  - Scans every installed `.bsp`'s `LUMP_PAKFILE` for `"Water"`-shader materials (`water_salvador_1.vmt`, `water_icelake.vmt`, `lazarus_water001/002`, `water_megaton`, `water_pier2`, etc.), strips `Proxies`, `$refracttexture`, `$reflecttexture`, and `$forceexpensive`, injects `"$forcecheap" "1"`, and replaces any BSP-only `$normalmap`/`$dudvmap` reference with stock Valve water VTFs (`water/tfwater001_normal` / `water/tfwater001_dudv`) so VGUI preloading hits zero missing-VTF errors before the map mounts.
+    Zero `DrawElements()`, zero refraction copy, immune to `AlphaModulate`.
+- **Stock & BSP `$forcecheap 1` Water (`67` water VMTs — `+12.5 FPS` / `+2.4%` Solo on `koth_suijin`!)**:
+  - In [`materialsystem/stdshaders/water.cpp:104-115, 530-566`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/materialsystem/stdshaders/water.cpp#L530-L566) and `CViewRender::DetermineWaterRenderInfo()` ([`game/client/viewrender.cpp:2433-2490`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/viewrender.cpp#L2433-L2490)), `"$forcecheap" "1"` immediately sets `bForceExpensive = false`, forces `DrawCheapWater()`, and early-returns before enabling reflection or refraction views!
+  - **Stack v11 bug fix**: Previous versions checked `"$forcecheap" not in text.lower()` without stripping `//` comments first, silently skipping **`44` stock + BSP water VMTs** that contained a commented-out `// $forcecheap 1` (like `water_icelake.vmt`, `water_reactor_expensive.vmt`, `water_vshnucleus.vmt`). Stripping comments first boosted patched water VMTs from `23 → 67`, delivering **`+12.46 FPS` (`+2.4%`) solo on `suijin.dem`** over vanilla `mastercomfig low` (`water=low`)—beating even `r_WaterDrawRefraction 0` (`+9.40 FPS`)!
 
 ---
 
-## 5. Package 3: DMX Binary Particle Compiler & Garbage Collector
+## 5. Package 3: DMX Binary Particle Compiler, Garbage Collector & the 52-Ray Bug
 
-**Target**: `tf2fps_03_clean_comp_particles` — `135` DMX-GC'd `.pcf` files (`26.03 MB → 7.19 MB`, `0/135` VPK overflows, `disguise.pcf` & `error.pcf` untouched).
+**Target**: `tf2fps_03_clean_comp_particles` — `135` DMX-GC'd `.pcf` files (`26.03 MB → 7.18 MB`, `0/135` VPK overflows, `disguise.pcf` & `error.pcf` untouched).
 
-### DMX `binary 2` (PCF 1) Format & Why Garbage Collection Is Required
+**Isolated Impact vs. Vanilla `mastercomfig 9.100.1 low` (`sbmrk24.dem`, 2-pass) — #1 BIGGEST SINGLE PACKAGE**:
+- **Full Package 3 solo**: `545.28 →` **`620.93 FPS`** (**`+75.65 FPS` / `+13.9%`!!**), 1% low `270.8 →` **`312.2`** (**`+15.3%`**), 0.1% low `215.2 →` **`253.6`** (**`+17.8%`**).
+- **Split ablation (each half tested independently against vanilla)**:
+  - **Clutter PCFs only (`91` PCFs)**: `545.28 →` **`582.07 FPS`** (**`+36.79 FPS` / `+6.7%`**).
+  - **Clean-Comp Combat PCFs only (`43` PCFs)**: `545.28 →` **`579.58 FPS`** (**`+34.30 FPS` / `+6.3%`**, 0.1% low `215.2 → 238.7` `+10.9%`).
+- **VPROF CPU cuts**: `ParticleMgr()->Simulate` `0.224 → 0.069 ms/f` (**`-69.3%`**), `CParticleCollection::Simulate` `0.0879 → 0.0057 ms/f` (**`-93.5%`**!), `CNewParticleEffect::DrawModel` `0.0713 → 0.0067 ms/f` (**`-90.6%`**), `GenerateSortedIndexList` `0.0247 → 0.0005 ms/f` (**`-98.0%`**), **AND `C_BaseAnimating::SetupBones` dropped `0.379 → 0.302 ms/f` (`-20.3%` / `-0.077 ms/f`!)** because killing bone-locked/attachment-bound particles eliminates particle-triggered `GetAttachment()` → `SetupBones(BONE_USED_BY_ATTACHMENT)` calls on mercs!
 
-Valve `.pcf` files are serialized DMX `binary 2` graphs:
+### DMX `binary 2` Garbage Collection & the Raw-Pointer Persistence Trap
 
-```text
-[ASCII Header\0] -> [u16 string_count][strings...] -> [u32 element_count]
-  -> [element headers: (u16 type_idx, cstr name, 16B GUID) * N]
-  -> [element attribute tables: (u32 attr_count, (u16 name_idx, u8 atype, value)...) * N]
-```
+- Because `casual-pre-loader` patches `.pcf` files in-place inside `tf2_misc_*.vpk`, every modified `.pcf` must satisfy `len(patched) <= len(original)`. `build_pack.py`'s mark-and-sweep `gc_pcf()` compacts unreachable operator elements and dead strings (`26.03 MB → 7.18 MB`, `0` overflows).
+- **`CParticleCollection::IsFinished()`** ([`particles/particles.cpp:2478-2505`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/particles/particles.cpp#L2478-L2505)) and `ProcessPSystem()` ([`game/client/particlemgr.cpp:1571-1585`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/particlemgr.cpp#L1571-L1585)):
+  - **Instant-retire clutter (`85` PCFs)**: Setting `emitters = []`, `renderers = []`, `operators = []`, `children = []` makes `IsFinished()` return `true` on frame 2, immediately unlinking and destroying the collection (`0` ongoing CPU cost).
+  - **Persistent-safe effects (`7` clutter PCFs + persistent combat children)**: Real raw `CNewParticleEffect*` pointers exist in TF2—most notably `CWeaponMedigun::m_hHealingTargetEffect.pEffect` ([`game/shared/tf/tf_weapon_medigun.cpp:2275-2282`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/shared/tf/tf_weapon_medigun.cpp#L2275-L2282), which calls `pEffect->StopEmission()` directly without `FindEffect()`), plus `C_TFPlayer::m_pTeleporterEffect` and `m_pSaveMeEffect` ([`game/client/tf/c_tf_player.cpp:5394, 8562-8572`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/tf/c_tf_player.cpp#L8562-L8572)). (Player condition effects in `c_tf_player.h:715-779` use auto-nulling `CUtlReference<CNewParticleEffect>`, `particles_new.h:334`, where persistence still prevents per-frame re-spawn churn.) For these, `_make_noop_pcf(..., persistent_safe=True)` injects a dummy `"emit_continuously"` emitter with `emission_rate = 1e-6`, `emission_duration = 0.0` so `MayCreateMoreParticles()` ([`particles/builtin_particle_emitters.cpp:405-419`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/particles/builtin_particle_emitters.cpp#L405-L419)) stays `true` while emitting effectively zero particles.
 
-Because `casual-pre-loader` patches `.pcf` files **in-place** inside Valve's `tf2_misc_*.vpk` (keeping VPK entry offsets intact), every modified `.pcf` **must satisfy `len(patched) <= len(original)`**. Simply emptying an operator list without garbage collection leaves orphaned operator elements and dead strings in the file—and adding even one new attribute can overflow the VPK slot.
+### Valve's 52-Ray Switch Fallthrough Bug & Case-Insensitive Operator Stripping
 
-`build_pack.py` implements a full **mark-and-sweep garbage collector (`gc_pcf`)** starting from root element `0`, remapping every `AT_ELEMENT` and `AT_ELEMENT_ARRAY` index and compacting the string table. Result: `26.03 MB → 7.19 MB` with **`0` overflows across all 135 PCFs**.
-
-### The Raw-Pointer Persistence Trap (`CParticleCollection::IsFinished`)
-
-You cannot blindly blank every particle system to `emitters = []`. Look at `particles/particles.cpp:2478-2505`:
+Inside `CWorldCollideContextData::CalculatePlanes()` ([`particles/builtin_constraints.cpp:466-534`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/particles/builtin_constraints.cpp#L466-L534)):
 
 ```cpp
-bool CParticleCollection::IsFinished( void ) {
-    if ( !m_pDef ) return true;
-    if ( m_nParticleFlags & PCFLAGS_FIRST_FRAME ) return false;
-    if ( m_nActiveParticles ) return false;
-    if ( m_bDormant ) return false;
-    for ( int i = 0; i < nEmitterCount; i++ )
-        if ( m_pDef->m_Emitters[i]->MayCreateMoreParticles(...) )
-            return false;
-    ...
-    return true;
+// particles/builtin_constraints.cpp:492-533
+case COLLISION_MODE_PER_FRAME_PLANESET:
+{
+    int nIndexOut = 0;
+    for( int i = -1; i <= 1; i++ )
+        for( int j = -1; j <= 1; j++ )
+            for( int k = -1; k <= 1; k++ )
+                if ( i || j || k )
+                    SetBaseTrace( nIndexOut++, rayStart, 1000.0 * Vector( i, j, k ), nCollisionGroup, false ); // 26 TraceLine() calls!
+    m_nNumFixedPlanes = nIndexOut;
+    m_nActivePlanes = nIndexOut;
 }
+// Long missing break. Added to Source2 in change 700053.
+// It's a bug, but changing it now could cause regressions, so
+// leaving it for now until someone decides it's worth fixing.
+#ifdef FP_EXCEPTIONS_ENABLED
+break;
+#endif
+case COLLISION_MODE_USE_NEAREST_TRACE:
+{
+    int nIndexOut = 0;
+    // Falls straight through and fires 26 MORE TraceLine() calls (52 total!),
+    // overwriting all 26 results from the first loop!
 ```
 
-- **Instant-retire clutter (`85` PCFs: unusuals, taunts, killstreaks, sparks, blood, shell ejection, weather, map smoke)**: Setting `emitters = []`, `renderers = []`, `operators = []`, `children = []` makes `IsFinished()` return `true` on frame 2, so Source immediately destroys and unlinks the particle collection—**zero ongoing per-frame simulation cost**.
-- **Raw-pointer persistent effects (`7` clutter PCFs + persistent combat children matching `RAW_PTR_PERSISTENT_TOKENS`: `medicgun`, `speechbubbles`, `teleported_fx`, `burningplayer`, `flamethrower`, `crit`, `soldierbuff`, `flag_particles`, `powerups`, `class_fx`, etc.)**: Certain TF2 gameplay entities store a raw `CNewParticleEffect*` pointer assuming the effect lives until the entity explicitly stops it; if `IsFinished()` returns `true` prematurely, the entity either re-spawns it every single frame or risks dangling-pointer state! For these, `_make_noop_pcf(..., persistent_safe=True)` injects a single dummy emitter:
-  - `functionName = "emit_continuously"`, `emission_rate = 1e-6`, `emission_duration = 0.0`, with zero renderers/operators.
-  - `MayCreateMoreParticles()` stays `true` (keeping the handle valid), `1e-6` emits ~0 particles per 11 days, and simulation cost drops to practically zero.
+This 52-ray bug is triggered unconditionally by `"Prevent passing through static part of world"` (`C_OP_WorldCollideConstraint`, [`builtin_constraints.cpp:575, 623`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/particles/builtin_constraints.cpp#L575)) and by `"Collision via traces"` (`C_OP_WorldTraceConstraint`, [`builtin_constraints.cpp:972, 1085`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/particles/builtin_constraints.cpp#L972)) whenever `collision mode == 0` (`COLLISION_MODE_PER_FRAME_PLANESET`). Inspecting all 135 pristine stock TF2 `.pcf` files reveals **`253` of `580`** `"Collision via traces"` operators (`238` explicit `0` + `15` default `0`) hit this 52-ray bug (`282` more run 26-ray mode `1`)!
 
-### Surgical Clean-Comp Combat Optimization (`43` Combat PCFs — `+10.1%` / `+56.7 FPS` Solo!)
-
-In isolated testing on `sbmrk24.dem` (`exp-17`), Package 3 alone delivered **`+10.1%` (`+56.7 FPS`, `562.89 → 619.56 FPS`)**, cut max frametime from `8.08 → 4.84 ms`, and slashed `CalcAttachments` from **`31.9 → 8.6 calls/frame`**.
-
-For gameplay-critical PCFs (rockets, stickies, medibeams, tracers, crits, explosions, Pyro flames, burning), `_optimize_clean_comp_pcf()` keeps tactical readability while removing CPU hogs and visual clutter:
-
-- **Strips expensive CPU operators (`EXPENSIVE_FUNCS`)**: `Collision via traces`, `Prevent passing through static part of world`, `Velocity Noise`, `Noise Vector`, `Noise Scalar`, `Position on Model Random`, `Movement Lock to Bone`, `Cull relative to model`, `Color Light from Control Point`.
-  - **The Valve 52-Ray Switch Fallthrough Bug (`particles/builtin_constraints.cpp:492-533`)**: `"Collision via traces"` (`C_OP_WorldTraceConstraint`) calls `CWorldCollideContextData::CalculatePlanes()`, where Valve accidentally omitted a `break;` statement and explicitly left it unfixed:
-    ```cpp
-    case COLLISION_MODE_PER_FRAME_PLANESET:
-    {
-        // Fires 26 TraceLine BSP raycasts (3x3x3 - 1 directions)
-        for (int i=-1; i<=1; i++) for (int j=-1; j<=1; j++) for (int k=-1; k<=1; k++)
-            if (i || j || k) SetBaseTrace(nIndexOut++, rayStart, 1000.0 * Vector(i,j,k), ...);
-    }
-    // Long missing break. Added to Source2 in change 700053.
-    // It's a bug, but changing it now could cause regressions, so
-    // leaving it for now until someone decides it's worth fixing.
-    case COLLISION_MODE_USE_NEAREST_TRACE:
-    {
-        // Falls straight through and fires 26 MORE TraceLine raycasts (52 total!),
-        // completely overwriting all 26 results from the first loop!
-    }
-    ```
-    Stripping `"Collision via traces"` kills that entire wasted 52-ray BSP trace burst!
-- **Engine fast-paths**: Sets `Sort particles = 0`, raises `maximum time step` to `0.1`, disables `Visibility Proxy Input Control Point Number` (`-1`), nulls `Refract`/`distortion`/`warpring` particle materials, caps `max_particles <= 8`, `emission_rate <= 15.0`, `num_to_emit <= 2`, and clamps bounding boxes to `±64`.
-- **DmeParticleChild wrapper resolution for Cleanmaxx combat visibility**:
-  - In DMX PCFs, parent systems reference children indirectly through `DmeParticleChild` wrapper elements (`child -> target_idx`). `_child_info()` resolves both wrappers and direct definitions so pruning actually hits target names/materials:
-    - **Explosions (`explosion.pcf`, `drg_cowmangler.pcf`)**: Prunes smoke, dustup, debris, confetti, and bubbles; prioritizes crisp `0.06–0.16 s` coreflash/shockwave cues (`max_particles <= 4`, `0.55×` scale).
-    - **Pyro flames (`flamethrower.pcf`, `drg_pyro.pcf`)**: Nulls Dragon's Fury smoke/drips/warp; scales active flames to `0.55×` radius and translucent `alpha 20–38` so you can track targets through flame streams.
-    - **Burning players (`burningplayer.pcf`)**: Kills `burningplayer_smoke*` and shrinks `burningplayer_red/blue` embers to `0.30×` radius, `alpha 22–40`, `max_particles 6`, `0.15–0.45 s` lifetime so burning enemies' neon heads stay 100% unobstructed.
+**Stack v11 bug fix**: [`particles/particles.cpp:36-102`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/particles/particles.cpp#L36-L102) (`s_RemapOperatorNameTable`) remaps legacy PCF `functionName`s case-insensitively via `Q_stricmp`. Earlier versions matched `EXPENSIVE_FUNCS` case-sensitively, silently missing **14** `"Initial Velocity Noise"` and **5** `"Color Light From Control Point"` (capital `From`) operators across stock PCFs. Stack v11 matches all post-rename and legacy aliases case-insensitively, alongside setting `Sort particles = 0` ([`particles/particle_sort.cpp:170-190`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/particles/particle_sort.cpp#L170-L190)), `maximum time step >= 0.1` ([`particles/particles.cpp:1971-1992`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/particles/particles.cpp#L1971-L1992)), `Visibility Proxy Input Control Point Number = -1` ([`builtin_particle_render_ops.cpp:52-85`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/particles/builtin_particle_render_ops.cpp#L52-L85)), and surgical Cleanmaxx smoke/flame/ember pruning.
 
 ---
 
@@ -290,52 +290,35 @@ For gameplay-critical PCFs (rockets, stickies, medibeams, tracers, crits, explos
 
 **Target**: `tf2fps_04_flat_world_props` — `9,637` stripped VMTs (`+6,631` BSP, `149` stock+BSP grime `$no_draw` overlays) + `7,522` Quake-muted `136`-byte `4×4` DXT1 VTFs (`+4,766` BSP, `113` matte dark-slate `#1C202A` sky faces).
 
-### Exact 136-Byte VTF v7.4 `4×4` DXT1 Binary Layout (`make_flat_1x1_vtf`)
+**Honest Isolated Impact vs. Vanilla `mastercomfig 9.100.1 low` (`sbmrk24.dem`, 2-pass)**:
+- **Full Package 4 solo**: `545.28 →` **`548.07 FPS`** (**`+2.79 FPS` / `+0.5%`**; VMT strip only: `+1.07 FPS`; flat VTFs only: `+3.28 FPS`).
+- **Why this honesty matters**: Many TF2 FPS packs market "flat textures" as a massive +100 FPS trick. On a modern GPU at 30% utilization, our isolated ablation proves flat world textures add **`~0.5%` FPS**—they are **primarily a Quake-style competitive target-contrast upgrade** (muted `22%` saturation / `[0.16, 0.62]` luminance world + `#1C202A` dark-slate sky so neon mercs pop cleanly) plus a VRAM/bandwidth/low-end-GPU win! (Stripping `$detail` and `$envmap` from world VMTs still eliminates per-draw `SHADER_SAMPLER12` / `SHADER_SAMPLER2` binds at [`lightmappedgeneric_dx9_helper.cpp:797-809, 869-874`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/materialsystem/stdshaders/lightmappedgeneric_dx9_helper.cpp#L797-L809).)
 
-Why generate a **`4×4` DXT1 v7.4 VTF with 3 mipmaps** (`136` bytes) instead of a `1×1` uncompressed RGBA8888 VTF?
-- DXT1 is hardware-compressed (`8 bytes` per `4×4` block) and universally accepted across every `mat_picmip` level (`-10` to `4`) in 64-bit Linux TF2 + DXVK without mip-chain rejection or format-conversion fallbacks.
-- Byte-for-byte layout matching Valve's `vtex.exe`:
-  - `0..79` (`80 B`): VTF v7.4 fixed header (`width=4, height=4, highResFmt=13 [DXT1], mips=3, lowResFmt=13 [DXT1], lw=4, lh=4, numResources=3`).
-  - `80..103` (`24 B`): 3-entry resource directory (`\x01\0\0\0` low-res @ `104`, `\x30\0\0\0` high-res @ `112`, `CRC\x02` inline CRC32 of pixel data).
-  - `104..111` (`8 B`): `4×4` DXT1 low-res thumbnail (`<HHI`: `c565, c565, 0`).
-  - `112..135` (`24 B`): 3 high-res mip levels stored smallest-first (`1×1` + `2×2` + `4×4`, `3 × 8 B`).
+### Technical Details Verified Against `tf2_src`
 
-### Quake-Contrast Palette & Matte Dark-Slate Skybox
-
-1. **Quake-Contrast Desaturation (`desaturate_quake_world`)**:
-   - Reads each original VTF's average sRGB directly from its `1×1` smallest mipmap (`extract_vtf_avg_color`), converts RGB → HLS, scales saturation to **`22%`** (`s * 0.22`), and maps luminance linearly into **`[0.16, 0.62]`** (`0.16 + l * 0.46`).
-   - Result: maps retain subtle RED/BLU base identity and architectural depth cues while eliminating high-frequency brick noise and blinding snow/terracotta glare—making bright neon players pop cleanly on every map.
-2. **Matte Dark-Slate Skybox (`#1C202A`) — Why `skybox/*.vmt` Is Never Rewritten**:
-   - `materialsystem/stdshaders/sky_hdr_dx9.cpp:25,65` binds `$hdrbasetexture` when running HDR; stripping keys from `skybox/*.vmt` can crash `Sky_HDR_DX9` or produce missing skies.
-   - Instead, Package 4 leaves all `skybox/*.vmt` files untouched and flattens the `113` stock LDR skybox face VTFs (`sky_*{up,dn,lf,rt,ft,bk}.vtf`) to uniform matte `#1C202A` (`r_fastsky 1`-style contrast for tracking rocket-jumping Soldiers and Demos).
-
-### 3-Pass Coverage Across Stock VPKs & All 243 Installed `.bsp` Maps
-
-- **Pass A (Stock Opaque VMTs)**: Strips `$bumpmap*`, `$ssbump`, `$envmap*`, `$detail*`, `$blendmodulatetexture`, `$parallaxmap*`, `$phong*`, `$rimlight*`, `$lightwarptexture`, and `Proxies` on opaque world & `models/props*` VMTs. Any VTF referenced by *any* `$translucent`, `$alphatest`, `$decal`, `$additive`, `glass/`, `signs/`, `overlays/`, `decals/`, or `effects/` VMT is added to `protected_vtfs` so fences, grates, glass, foliage, and signs are never turned opaque.
-- **Pass B (Stock VTFs Referenced by BSPs)**: Flattens remaining opaque stock world/prop VTFs directly from `tf2_textures_dir.vpk` (covering BSPs that define custom VMTs pointing at Valve's stock VTFs), plus selectively `$no_draw`-blanks cosmetic grime/stain/blood/crack/poster VMTs under `materials/overlays/` while keeping `OVERLAY_KEEP_TOKS` (capture zones, cart start, arrows, stripes, tracks, vents, doors).
-- **Pass C (All 243 Installed `.bsp` `LUMP_PAKFILE`s)**:
-  - Exploiting `basefilesystem.cpp:932` (custom VPK beats BSP `LUMP_PAKFILE`), Pass C scans every `.bsp` in `tf/maps/`, flattens all opaque world materials **and** all custom BSP model directories (`models/custom/`, `models/propper/`, `models/applejack/`, `models/premuda/`, `models/rumford/`, `models/venice/`, etc., excluding `BSP_MODEL_SKIP_DIRS`: players, weapons, buildables, items, flags, payloads, effects), and blanks pure-cosmetic BSP overlays (`embargo/overlays/*` pinups, `casino/overlays/*` playing cards, graffiti, dartboards, leaf piles).
-  - **Preload Checkerboard Prevention**: Because VGUI preloads materials on the Main Menu *before* any `.bsp` is mounted, a custom BSP VMT referencing a VTF that only lives inside a `.bsp` would load as pink/black checkerboard! Pass C avoids this completely by **flattening VTFs first** and **only emitting a BSP VMT when every `$basetexture`/`$basetexture2` it references exists in `written_vtfs` or stock `tf2_textures_dir.vpk`** (and its braces are balanced).
+- **136-Byte `4×4` DXT1 VTF v7.4 Layout (`make_flat_1x1_vtf`)**: Matches `VTFFileHeaderV7_3_t` (`80 B`, [`public/vtf/vtf.h:541-556`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/public/vtf/vtf.h#L541-L556)) + 3 ascending `ResourceEntryInfo` entries (`24 B`, required by binary search in `CVTFTexture::FindResourceEntryInfo()`, [`vtf/vtf.cpp:1256-1280`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/vtf/vtf.cpp#L1256-L1280)) + `8 B` low-res thumb + `24 B` smallest-first high-res mips ([`vtf/vtf.cpp:727-729`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/vtf/vtf.cpp#L727-L729), [`bitmap/imageformat.cpp:141-166`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/bitmap/imageformat.cpp#L141-L166)). In [`materialsystem/ctexture.cpp:4420-4433`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/materialsystem/ctexture.cpp#L4420-L4433), `mat_picmip` degradation stops at `nClampX > 4 && nClampY > 4`, so `4×4` DXT1 loads cleanly across every `mat_picmip` setting without `TEXTUREFLAGS_NOLOD`.
+- **Why `skybox/*.vmt` Is Never Stripped**: `Sky_HDR_DX9` ([`materialsystem/stdshaders/sky_hdr_dx9.cpp:175-176, 267-269`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/materialsystem/stdshaders/sky_hdr_dx9.cpp#L175-L176)) calls `params[HDRBASETEXTURE]->GetTextureValue()` unconditionally when HDR is active (`mat_hdr_level > 0`); stripping `$hdrbasetexture` makes `CMaterialVar::GetTextureValue()` ([`materialsystem/cmaterialvar.cpp:915-918`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/materialsystem/cmaterialvar.cpp#L915-L918)) return `ErrorTexture()` (pink/black checkerboard sky). Flattening stock LDR skybox face VTFs (`sky_*{up,dn,lf,rt,ft,bk}.vtf`) leaves `skybox/*.vmt` intact.
+- **3-Pass Coverage & Checkerboard Prevention**: Pass A (stock opaque VMTs + `protected_vtfs` for fences/grates/glass/foliage/signs), Pass B (remaining stock opaque VTFs + selective grime `$no_draw`), and Pass C (all installed `tf/maps/*.bsp` `LUMP_PAKFILE`s, flattening VTFs first and only emitting a BSP VMT if every `$basetexture`/`$basetexture2` exists outside the BSP so Main Menu VGUI preloading never triggers missing-texture checkerboards).
 
 ---
 
-## 7. Package 5: Lean `technohud` — Two Deep VGUI2 Engine Fixes
+## 7. Package 5a & 5b: VGUI2 Fixes — The 1440p/1080p `CTFTeamStatus` Hitch & Zero-Refract Sniper No-Scope
 
-**Target**: `!00_tf2fps_lean_technohud` (the `!00_` prefix sorts lexicographically ahead of `technohud` in `tf/custom/`, making it a clean non-destructive override).
+Stack v11 ships **two** non-destructive HUD overlays (both pure VGUI2 `.res`, working even on **`sv_pure 2`**):
+- **`!00_tf2fps_stock_hud_fixes`** (Package 5a): for **Stock Valve HUD** users (1440p `CTFTeamStatus` `181/4/1` fix + Zero-Refract Sniper No-Scope).
+- **`!00_tf2fps_lean_technohud`** (Package 5b): for **`technohud`** users (adds stripped looping HUD animations + 12 hidden/decorative subpanels disabled).
 
-### 7.1 The 1440p `CTFTeamStatus::PerformLayout()` 14 ms Mid-Match Hitch
+### 7.1 The 1440p (and 1080p!) `CTFTeamStatus::PerformLayout()` Proportional-Rounding Hitch
 
-Live 2026 EU Casual profiling on `pl_patagonia` and `pl_citadel` uncovered recurring **`12–14.4 ms` frametime spikes** (`4,168` `ApplySchemeSettings` calls in 60 seconds, `5.1–5.3 ms` self time, `7.0–7.6 ms` inside `InternalThinkTraverse`). Binary-searching HUD files isolated it to a single element: `TeamStatus` (`resource/ui/hudmatchstatus_base.res`).
-
-#### Root Cause in `tf2_src`
-
-In `game/client/tf/tf_teamstatus.cpp:435-458`:
+In [`game/client/tf/tf_teamstatus.cpp:425-458`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/tf/tf_teamstatus.cpp#L425-L458):
 
 ```cpp
-// Compute scaled pixel width per player panel:
-int nNewWide = iTeamCount <= 6 ? m_iMaxSize
-    : ( iMaxExpand - ( iGap * ( iTeamCount - 1 ) ) ) / iTeamCount;
-
+// game/client/tf/tf_teamstatus.cpp:425-458
+int& iMaxExpand = iTeam == TF_TEAM_BLUE ? m_iTeam1MaxExpand : m_iTeam2MaxExpand;
+const int iGap  = RemapValClamped( iTeamCount, 6, 12, m_i6v6Gap, m_i12v12Gap );
+...
+int nNewWide = iTeamCount <= 6 ? m_iMaxSize : ( iMaxExpand - ( iGap * ( iTeamCount - 1 ) ) ) / iTeamCount;
+...
 // "This is expensive, so only do it if we need to"
 if ( nNewWide != m_PlayerPanels[i]->GetWide() )
 {
@@ -347,33 +330,29 @@ if ( nNewWide != m_PlayerPanels[i]->GetWide() )
 }
 ```
 
-And in `vgui2/src/Scheme.cpp:1121-1137` (`proH = 480`, so at **2560×1440**, `scale = 1440 / 480 = 3.0`):
+And in [`vgui2/src/Scheme.cpp:1121-1137`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/vgui2/src/Scheme.cpp#L1121-L1137) (`proH = 480`, so at `2560×1440`, `scale = 1440 / 480 = 3.0`):
 
 ```cpp
-int CSchemeManager::GetProportionalNormalizedValue_( ..., int scaledValue ) {
-    float scale = (float)rootTall / (float)proH; // 3.0 at 1440p
-    return (int)( scaledValue / scale );         // INTEGER TRUNCATION!
-}
-int CSchemeManager::GetProportionalScaledValue_( ..., int normalizedValue ) {
-    double scale = (double)rootTall / (double)proH; // 3.0 at 1440p
+// vgui2/src/Scheme.cpp:1121-1137
+int CSchemeManager::GetProportionalScaledValue_( int rootWide, int rootTall, int normalizedValue ) {
+    double scale = (double)rootTall / (double)proH; // 3.0 at 1440p, 2.25 at 1080p
     return (int)( normalizedValue * scale );
+}
+int CSchemeManager::GetProportionalNormalizedValue_( int rootWide, int rootTall, int scaledValue ) {
+    float scale = (float)rootTall / (float)proH;    // INTEGER TRUNCATION!
+    return (int)( scaledValue / scale );
 }
 ```
 
-Watch what happens whenever **`nNewWide % 3 != 0`**:
-1. `PerformLayout()` computes e.g. `nNewWide = 37 px` (for 12 players with `technohud`'s `max_expand = 150, 12v12_gap = 1`: `(450 - 3 * 11) / 12 = 34 px`, `34 % 3 = 1`).
+Whenever `int(int(nNewWide / scale) * scale) != nNewWide` (at 1440p: whenever **`nNewWide % 3 != 0`**):
+1. For 12 players with `technohud`'s `max_expand = 150, 12v12_gap = 1`: `nNewWide = (450 - 3 * 11) / 12 = 34 px` (`34 % 3 = 1`).
 2. `GetProportionalNormalizedValueEx(34)` truncates `int(34 / 3.0) = 11`.
-3. `ApplySettings()` converts `"wide" "11"` back to scaled pixels: `11 * 3 = 33 px`.
-4. Now `m_PlayerPanels[i]->GetWide() == 33 != 34`!
-5. **Every subsequent layout pass** sees `34 != 33` and re-executes `ApplySettings()` + `InvalidateLayout(false, true)` across every player panel and all their child elements, triggering a **`~1,376`-call `ApplySchemeSettings` cascade** (`5.1–5.3 ms` self, `12–14.4 ms` frametime hitch)!
+3. `ApplySettings()` scales `"wide" "11"` back to `11 * 3 = 33 px`.
+4. `m_PlayerPanels[i]->GetWide()` becomes `33 != 34`! Every subsequent `PerformLayout()` pass sees `34 != 33` and re-runs `ApplySettings()` + `InvalidateLayout(false, true)` across every player panel and all their children—triggering a **`~1,376`-call `ApplySchemeSettings` cascade** (`5 ms` self, `7 ms` `InternalThinkTraverse`, **`14–15.7 ms` frametime hitches!**).
 
-#### Why Both Stock `technohud` and Stock Valve HUD Hit This at 1440p
-
-Remember `iMaxExpand` and `iGap` are themselves scaled by `3` from the `.res` file (`M = 3 * max_expand`, `G = 3 * gap`), and `iGap = RemapValClamped(iTeamCount, 6, 12, 3*g6, 3*g12)`. Because `M` is already a multiple of `3`, `nNewWide = (M - iGap*(N-1)) // N` is divisible by `3` if and only if the quotient lands on a multiple of `3`:
-
-| Team Size `N` | Stock Valve (`133 / 4 / 1`) `nNewWide` (`% 3`) | Stock `technohud` (`150 / 1 / 1`) `nNewWide` (`% 3`) | **Stack v10 (`181 / 4 / 1`) `nNewWide` (`% 3`)** |
+| Team Size `N` | Stock Valve HUD (`133 / 4 / 1`) `nNewWide` (`% 3`) | Stock `technohud` (`150 / 1 / 1`) `nNewWide` (`% 3`) | **Fix (`181 / 4 / 1`) `nNewWide` (`% 3`)** |
 |---:|---|---|---|
-| `1..6` (`max_size`) | `57 px` (`0` OK) | `57 px` (`0` OK) | **`57 px` (`0` OK)** |
+| `1..6` (`max_size 19`) | `57 px` (`0` OK) | `57 px` (`0` OK) | **`57 px` (`0` OK)** |
 | `7` | `48 px` (`0` OK) | `61 px` (**`1` HITCH**) | **`69 px` (`0` OK)** |
 | `8` | `42 px` (`0` OK) | `53 px` (**`2` HITCH**) | **`60 px` (`0` OK)** |
 | `9` | `38 px` (**`2` HITCH**) | `47 px` (**`2` HITCH**) | **`54 px` (`0` OK)** |
@@ -384,214 +363,213 @@ Remember `iMaxExpand` and `iGap` are themselves scaled by `3` from the `.res` fi
 | `14` | `25 px` (**`1` HITCH**) | `29 px` (**`2` HITCH**) | **`36 px` (`0` OK)** |
 | `15` | `23 px` (**`2` HITCH**) | `27 px` (`0` OK) | **`33 px` (`0` OK)** |
 
-Stock `technohud` mismatched on **5 of 6** Casual team sizes (`7, 8, 9, 11, 12`)—and even Valve's default HUD mismatches on `9, 10, 11` (plus `14, 15`)! Setting `team1_max_expand "181"`, `team2_max_expand "181"`, `6v6_gap "4"`, `12v12_gap "1"` guarantees **`nNewWide % 3 == 0` for EVERY team size 1v1 through 15v15 at 2560×1440**.
+#### Isolated `--vprof` Proof on BOTH Stock Valve HUD and `technohud` (2560×1440)
 
-- **Measured result**: Max frametime dropped **`-59.1%`** on `pl_patagonia` (`14.36 → 5.87 ms`), **`-50.2%`** on `pl_citadel` (`12.68 → 6.31 ms`), and **`-30.1%`** on `swift.dem` (`12.15 → 8.49 ms`), lifting 0.1% lows by **`+25.9` to `+39.8 FPS`** (pushing `swift.dem`'s 0.1% low to **`392.9 FPS`**—above 360 Hz even at the 0.1% tail!).
-- **Other resolutions**: At 1080p (`scale = 1080 / 480 = 2.25`), the same rounding check applies whenever `int(int(nNewWide / 2.25) * 2.25) != nNewWide`; you can plug any screen height into the exact `Scheme.cpp` formula above to find a zero-mismatch `(max_expand, 6v6_gap, 12v12_gap)` triple for your monitor.
+| Demo (60 s live Casual window) | HUD Configuration | `ApplySchemeSettings` Calls | `InternalThinkTraverse` Peak | `_Host_RunFrame` Peak | Max Frametime | 0.1% Low |
+|---|---|---:|---:|---:|---:|---:|
+| **`pl_citadel`** (`10–11p` teams) | Stock Valve HUD (`133/4/1`) | `2,639` | `3.62 ms` | `7.47 ms` | `8.94 ms` | `198.8 FPS` |
+| **`pl_citadel`** (`10–11p` teams) | **Stock Valve HUD + `181/4/1` ONLY** | **`1,616` (`-38.8%`)** | `3.68 ms` | **`5.94 ms`** | **`7.50 ms` (`-16.2%`)** | **`211.9 FPS` (`+13.1`)** |
+| **`pl_citadel`** | Stock `technohud` (`150/1/1`) | `4,690` | `7.03 ms` | `11.92 ms` | `14.47 ms` | `163.9 FPS` |
+| **`pl_citadel`** | **`technohud` + `181/4/1` ONLY** | **`1,615` (`-65.6%`)** | **`4.03 ms`** | **`6.22 ms`** | **`7.97 ms` (`-44.9%`)** | **`184.7 FPS` (`+20.9`)** |
+| **`pl_patagonia`** (`12v12`) | Stock `technohud` (`150/1/1`) | `4,168` | `7.29 ms` | `13.47 ms` | `15.73 ms` | `173.6 FPS` |
+| **`pl_patagonia`** (`12v12`) | **`technohud` + `181/4/1` ONLY** | **`1,378` (`-66.9%`)** | **`3.45 ms`** | **`6.01 ms`** | **`6.97 ms` (`-55.7%`)** | **`191.9 FPS` (`+18.3`)** |
 
-### 7.2 Zero-Refract `pin_to_sibling` Sniper No-Scope (Works Even on `sv_pure 2`)
+*(Even the control case confirms the modular math: on `pl_patagonia`, teams stayed at 12v12 where Valve's stock `133/4/1` lands on `30 px` [`30 % 3 == 0`], so stock HUD `133` vs `181` were flat `6.55 vs 6.40 ms`—whereas `pl_citadel` hit 10–11p where Valve's stock `133` mismatches `34%3=1 / 32%3=2`, giving Valve's own stock HUD a **`+13.1 FPS` 0.1% low** and **`-16.2%` max frametime** win!)*
 
-Normally, trying to move `HudScope` off-screen via `xpos`/`ypos` in `scripts/hudlayout.res` fails because `CHudScope::ApplySchemeSettings()` (`game/client/tf/tf_hud_scope.cpp:362`) explicitly resets its bounds to fullscreen:
+> **Note for `1920×1080` players (`scale = 1080 / 480 = 2.25 = 9/4`)**:
+> At 1080p, `int(int(x / 2.25f) * 2.25) == x` holds **if and only if `x % 9 == 0`**! That means even Valve's default `max_size "19"` (`int(19 * 2.25) = 42` → `int(42 / 2.25) = 18` → `int(18 * 2.25) = 40 != 42`) hitches on 1v1–6v6 at 1080p (`max_size` needs to be a multiple of `4`, e.g., `16` or `20`), and `181/4/1` is specifically tuned for **1440p** (it mismatches 8 of 10 sizes at 1080p). At 1080p, test `(max_size, max_expand, 6v6_gap, 12v12_gap)` triples against `int(int(x / 2.25) * 2.25) == x`, or set `tf_use_match_hud 0` (`match_hud=off`).
 
-```cpp
-GetHudSize(screenWide, screenTall);
-SetBounds(0, 0, screenWide, screenTall);
-```
+### 7.2 Zero-Refract `pin_to_sibling` Sniper No-Scope & Looping HUD Animations
 
-And simply replacing the scope texture with a transparent VMT still calls `CHudScope::Paint()` (`tf_hud_scope.cpp:394-397`), which runs **`UpdateRefractTexture()`** (a full 1440p framebuffer copy!) on every zoomed frame and still draws the 16:9 black sidebars with VGUI primitives.
-
-The clean VGUI2 solution exploits the exact execution order in `Panel::PerformApplySchemeSettings()` (`vgui2/vgui_controls/Panel.cpp:4150-4155`):
-
-```cpp
-ApplySchemeSettings( pScheme );  // 1. CHudScope resets bounds to (0, 0, W, H)
-ApplyOverridableColors();
-UpdateSiblingPin();              // 2. Immediately pins HudScope to NoScopeAnchor!
-```
-
-By adding a 1×1 `EditablePanel` named `NoScopeAnchor` at `(9999, 9999)` and adding `"pin_to_sibling" "NoScopeAnchor"` to `HudScope`:
-1. `VPanel::Solve()` (`vgui2/src/VPanel.cpp:188-221`) shifts `HudScope`'s position to `(9999, 9999)`.
-2. Every frame, `Panel::PaintTraverse()` (`vgui2/vgui_controls/Panel.cpp:1176-1180`) checks the clipped screen rectangle:
-   ```cpp
-   ipanel()->GetClipRect( vpanel, clipRect[0], clipRect[1], clipRect[2], clipRect[3] );
-   if ( ( clipRect[2] <= clipRect[0] ) || ( clipRect[3] <= clipRect[1] ) )
-       repaint = false;
-   ```
-3. `repaint` becomes `false`, so **`CHudScope::Paint()` is never called at all**—eliminating the black circle, 16:9 sidebars, **and** `UpdateRefractTexture()`, while leaving `HudScopeCharge` (the separate charge-meter element) 100% intact. Because it is pure `.res`, it works even on `sv_pure 2`.
-
-### 7.3 HUD Animations & Heavy Subpanels
-
-Package 5 also clears looping pulse animations in `hudanimations_th.txt` (`HudHealthBonusPulseLoop`, `HudHealthDyingPulseLoop`, `HudLowAmmoPulseLoop`, `HudMedicChargedLoop`, `DamagedPlayer`, `HitMarker`) and disables `12` hidden/decorative `technohud` subpanels (`FrontParticlePanel`, `RoundSignModel`, `MatchDoors`, `ClassModelPanel`, duplicate text drop-shadows).
+- **Sniper No-Scope**: `CHudScope::ApplySchemeSettings()` ([`game/client/tf/tf_hud_scope.cpp:360-363`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/tf/tf_hud_scope.cpp#L360-L363)) resets `HudScope` to fullscreen `(0, 0, W, H)`, and `CHudScope::Paint()` ([`tf_hud_scope.cpp:394-397`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/tf/tf_hud_scope.cpp#L394-L397)) immediately calls `UpdateRefractTexture()`. However, `Panel::PerformApplySchemeSettings()` ([`vgui2/vgui_controls/Panel.cpp:4150-4155`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/vgui2/vgui_controls/Panel.cpp#L4150-L4155)) calls `UpdateSiblingPin()` right *after* `ApplySchemeSettings()`. Pinning `HudScope` to an off-screen `EditablePanel` (`NoScopeAnchor` at `(9999, 9999)`) makes `VPanel::Solve()` ([`vgui2/src/VPanel.cpp:188-221`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/vgui2/src/VPanel.cpp#L188-L221)) shift `HudScope` off-screen so `Panel::PaintTraverse()` ([`vgui2/vgui_controls/Panel.cpp:1175-1180`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/vgui2/vgui_controls/Panel.cpp#L1175-L1180)) sets `repaint = false`—completely skipping `CHudScope::Paint()`, the black circle, 16:9 sidebars, **and** `UpdateRefractTexture()`, while keeping `HudScopeCharge` intact!
+- **Looping HUD Animations (`!00_tf2fps_lean_technohud`)**: Inside `AnimationController::UpdateActiveAnimations()` ([`vgui2/vgui_controls/AnimationController.cpp:815-871, 1676-1693`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/vgui2/vgui_controls/AnimationController.cpp#L1676-L1693)), every custom animated panel property (`Alpha`, `Blur`, `TextColor`) **heap-allocates `new KeyValues(...)`, string-scans `PanelAnimationMap` via `SetInfo()`, and calls `deleteThis()` every single frame**. Stripping looping pulse events + 12 hidden/duplicate subpanels + the `181/4/1` fix gained **`+14.33 FPS` (`+2.6%`)** over stock `technohud` on `sbmrk24.dem` (`550.59 → 564.92 FPS`, 0.1% low `203.4 → 223.9`, max `13.46 → 9.94 ms`).
 
 ---
 
-## 8. Package 6: Single-Bind DXT5 Quake Brightskins & Exact UV Rasterization
+## 8. Package 6: Single-Bind DXT5 Quake Brightskins, Exact UV Rasterization & ÜberCharge Fresnel Fix
 
-**Target**: `tf2fps_06_quake_brightskins` — `191` single-bind VMTs (`161` player VMTs across all 9 classes + `30` neon projectiles & buildings) + `20` tiny VTFs (`8` × `160 B` solid DXT5, `2` × `136 B` solid DXT1 Uber, `10` × `128×128` triangle-exact 2-tone DXT5).
+**Target**: `tf2fps_06_quake_brightskins` — `191` VMTs (`161` player VMTs across all 9 classes + `30` zero-proxy neon projectiles & Engineer buildings) + `20` tiny VTFs (`8 × 160 B` solid DXT5, `2 × 136 B` solid DXT1 Uber, `10 × 128×128` triangle-exact 2-tone DXT5), pre-prefixed under `materials/console/` for native `sv_pure 1` support.
 
-Pre-prefixed directly under `materials/console/` so it is **100% `sv_pure 1` native** (zero VGUI preload required) and can be toggled on/off independently in `casual-pre-loader` without touching Package 2.
+**Measured Performance Impact**:
+- On `sbmrk24.dem` (stacked on Package 2): `603.592 →` **`603.594 FPS`** (**`0.00%` overhead**).
+- On live 2026 Casual `swift.dem` (Full Stack v11 without vs. with Package 6, 2-pass): `825.86 →` **`830.49 FPS`** (**`+4.63 FPS` FASTER** with Package 6 enabled! 1% low `516.8 → 520.1`, 0.1% low `401.3 → 408.8`), thanks to collapsing 223 large stock player/building/projectile textures into 20 tiny cached VTFs and zero-proxy building/projectile VMTs.
 
-### 8.1 Single-Bind DXT5 Alpha Self-Illum (`+3.84 FPS` over `$selfillummask`)
+### 8.1 DXT5 Alpha Self-Illum vs. `$selfillummask` (`+3.84 FPS` saved)
 
-To make mercs pop cleanly in dark hallways without looking completely flat/unshaded, we want **Hybrid Quake Glow**: ~80% self-illuminated + 20% half-Lambert 3D shading (and 90% on stickies/pipes).
+In [`materialsystem/stdshaders/vertexlitgeneric_dx9_helper.cpp:271-285, 341-344, 928-938, 1068`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/materialsystem/stdshaders/vertexlitgeneric_dx9_helper.cpp#L928-L938) and [`vertexlit_and_unlit_generic_ps2x.fxc:439-444`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/materialsystem/stdshaders/vertexlit_and_unlit_generic_ps2x.fxc#L439-L444):
+- When `$selfillum 1` is set *without* `$selfillummask`, Source skips loading a second custom VTF (`line 341`), binds the shared standard `TEXTURE_BLACK` dummy on `SHADER_SAMPLER11` (`line 936`, deduped in `CShaderAPIDx8::BindTexture` with zero per-material texture state churn), sets `c3.w = 0.0` (`line 1068`), and selects `baseColor.aaa` in the pixel shader (`lerp(baseColor.aaa, vSelfIllumMask, 0.0)`).
+- Embedding uniform linear alpha **`204`** (`0.80` glow) / **`230`** (`0.90` on stickies/pipes) into a `160`-byte `4×4` DXT5 `$basetexture` (`TEXTUREFLAGS_EIGHTBITALPHA`) avoids unique `$selfillummask` binds and recovered **`+3.84 FPS`** (`842.64 → 846.48 FPS`) over Stack v8's 2-texture `$selfillummask`.
 
-- **Naive approach (Stack v8)**: Use a DXT1 `$basetexture` + a separate `$selfillummask` VTF → forces **2 texture binds** per player drawcall. Measured cost on `swift.dem`: **`-3.84 FPS`** (`842.64` vs `846.48 FPS`).
-- **Single-bind DXT5 approach (Stack v8.1+)**: In Source's `VertexLitGeneric`, when `"$selfillum" "1"` is set *without* `$selfillummask`, the pixel shader reads the self-illumination mask directly from **`$basetexture`'s alpha channel**!
-- `make_flat_1x1_dxt5_vtf()` encodes a `160`-byte `4×4` DXT5 VTF (`TEXTUREFLAGS_EIGHTBITALPHA`) with uniform alpha **`204`** (`204 / 255 = 0.80` linear glow on players/buildings) or **`230`** (`0.90` on stickies/pipes). Zero second texture bind—recovering the full `+3.84 FPS`.
+### 8.2 Exact `.dx90.vtx` + `.vvd` + `.mdl` Triangle UV Rasterization
 
-### 8.2 Exact `.dx90.vtx` + `.vvd` + `.mdl` Triangle UV Rasterization for 2-Tone Heads
+For the 5 classes whose headgear/gas-mask shares material 0 with the body (Pyro, Soldier, Engineer, Scout, Sniper), `build_bodypart_uv_mask()` parses `.vvd` LOD fixups (`48`-byte vertex stride, UV at `+40`), `.mdl` bodyparts, and `.dx90.vtx` LOD 0 triangle strips/lists (`STRIP_IS_TRISTRIP` / `STRIP_IS_TRILIST`), rasterizes exact `128×128` head vs. body bitmaps, dilates `head_grid` by 2 pixels strictly into uncovered UV background (`if not body_grid[y][x]`, zero collar bleed), and encodes DXT5 mips with `c0 > c1` (4-color opaque mode) + `TEXTUREFLAGS_NOLOD`.
 
-Four classes (Heavy, Demoman, Medic, Spy) already assign a dedicated `_head` material to their head mesh. The other five classes—**Pyro** (`head`), **Soldier** (`hat`), **Engineer** (`hat`), **Scout** (`hat`, `headphones`), and **Sniper** (`hat`)—pack their headgear/gas-mask directly into **material 0** alongside the body!
+### 8.3 Stack v11 Bug Fix: Making ÜberCharge Fresnel Fade-Flashing Actually Execute
 
-To give *all 9 classes* crisp blazing gold (RED `#FFEC20`) / ice-cyan (BLU `#C0FFFF`) heads with zero color bleeding onto collars or shoulders, `build_bodypart_uv_mask()` parses TF2's actual binary geometry:
-
-1. **VVD vertex table**: Applies `mstudiovertex_t` LOD fixup tables (`48`-byte stride, UV `float2` at offset `+40`).
-2. **MDL bodyparts & meshes**: Identifies which bodyparts belong to `head_bodyparts` vs. body, filtering to `material == 0`.
-3. **`.dx90.vtx` LOD 0 triangle strips & lists**: Decodes `STRIP_IS_TRISTRIP` (`0x02`) and `STRIP_IS_TRILIST` indices into exact vertex UVs and rasterizes every triangle onto separate `128×128` `head_grid` and `body_grid` bitmaps.
-4. **2-pixel background-only gutter dilation**: Dilates `head_grid` by 2 texels **strictly into uncovered UV background** (`if not body_grid[y][x]`), eliminating bilinear seam artifacts at UV island edges with zero bleed onto body triangles.
-5. **DXT5 encoding & mip pyramid**: `make_two_tone_dxt5_vtf()` enforces `c0 > c1` (required so DXT stays in 4-color opaque interpolation mode rather than 3-color + 1-bit punch-through), embeds `alpha = 204` into every DXT5 block, sets `TEXTUREFLAGS_CLAMPS | TEXTUREFLAGS_CLAMPT | TEXTUREFLAGS_NOLOD | TEXTUREFLAGS_EIGHTBITALPHA`, and writes the full mip pyramid smallest-first.
-
-### 8.3 ÜberCharge Flashing & Zero-Proxy Neon Projectiles/Buildings
-
-- **ÜberCharge VMTs**: Use bright white-tinted team colors (`#FFD6E0` RED / `#D4F2FF` BLU) with `$selfIllumFresnel 1` and the exact stock `InvulnLevel` → `LessOrEqual` → `Sine` → `Equals` proxy chain driving `$selfillumfresnelminmaxexp[1]`, so fading Ubers flash unmistakably.
-- **Neon Projectiles & Buildings (`30` VMTs)**: Zero-proxy `VertexLitGeneric` (`90%`-lit Stickybombs across all 4 variants, Demoman Pipes / Iron Bomber / Loose Cannon balls; `80%`-lit Sentries, Mini-Sentries, Dispensers, Teleporters, Toolboxes), while leaving Wrangler shields, Dispenser screens, and teleporter direction arrows untouched.
+Our `tf2_src` audit caught a subtle shader bug in Stack v8–v10's `_quake_uber_vmt`:
+- In [`materialsystem/stdshaders/vertexlitgeneric_dx9_helper.cpp:670-750`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/materialsystem/stdshaders/vertexlitgeneric_dx9_helper.cpp#L670-L750), the `SELFILLUMFRESNEL` static combo (which reads pixel shader register `c11` set at `line 1096` from `$selfillumfresnelminmaxexp`) is **ONLY** compiled on the `if ( bHasBump || bHasDiffuseWarp )` branch (`vertexlit_and_unlit_generic_bump_ps*`)!
+- Without `$bumpmap` or `$lightwarptexture`, `_quake_uber_vmt` took the `else` branch (`vertexlit_and_unlit_generic_ps2x.fxc`), which **completely ignores `c11`**, so fading ÜberCharges never flashed!
+- **The Stack v11 fix**: Adding `"$lightwarptexture" "console/models/player/tf2fps_quake/{red,blue}_uber"` sets `bHasDiffuseWarp = true` (`lines 336, 385`—works even under `mat_bumpmap 0; mat_phong 0`!), routes into `vertexlit_and_unlit_generic_bump_ps*` with `SELFILLUMFRESNEL = 1` (`lines 694, 738`), binds `TEXTURE_NORMALMAP_FLAT` on `s3` (`line 1053`), and **skips binding/sampling `s9`** because `LIGHTWARPTEXTURE` checks `bHasDiffuseWarp && !bHasSelfIllumFresnel` (`lines 692, 1099`)! Zero extra VTFs, 100% `sv_pure 1` native, and fading ÜberCharges genuinely flash.
 
 ---
 
-## 9. Console Variables (`autoexec_fps_overrides.cfg`) by Engine Subsystem
+## 9. Audited Console Variables (`autoexec_fps_overrides.cfg`) — Strictly Beyond `mastercomfig low`
 
-Every ConVar in `dist/autoexec_fps_overrides.cfg` is verified **non-cheat** in `tf2_src` and targets a specific CPU or visual-clarity bottleneck:
+Stack v10's `autoexec_fps_overrides.cfg` had 88 ConVars—**64** of which were already identical to vanilla `mastercomfig 9.100.1 low`, plus 4 dead ConVars, 3 inverted ConVars, 1 Xbox-360-only ConVar, and `sv_cheats`-clamped `r_lod 6`.
 
-| Subsystem | Key ConVars | Exact Engine Mechanism (`tf2_src`) & Measured Impact |
-|---|---|---|
-| **Dual-Pass Water Elimination** | `alias cheap_water_override cheap_water_full`, `r_WaterDrawReflection 0`, `r_WaterDrawRefraction 0`, `r_waterforceexpensive 0`, `r_waterforcereflectentities 0`, `tf_water_resolution 32`, `r_cheapwaterstart 0`, `r_cheapwaterend 0.1` | `CAboveWaterView::Draw()` (`game/client/viewrender.cpp:5764-5791`) submits a full second reflection/refraction scene pass (`2.00×` `DrawWorld`/`DrawOpaqueRenderables` into a 2048×2048 RT). On `koth_suijin`, killing `water=ultra` cut scene passes from `1.82× → 1.00×`, dropped `Mat_ThreadedEndframe` spikes from `7.38 → 0.22 ms`, and lifted 0.1% lows **`+42.3%`**! |
-| **$O(N^2)$ Eye Lookat & Facial Anim** | `tf_clientsideeye_lookats 0`, `r_flex 0`, `flex_rules 0`, `flex_smooth 0`, `r_teeth 0`, `r_eyes 0`, `r_eyemove 0`, `blink_duration 0`, `phonemesnap 0`, **`anim_3wayblend 1`** | `C_TFPlayer::UpdateLookAt()` (`game/client/tf/c_tf_player.cpp:6626`) runs an $O(N^2)$ player-vs-player loop to point pupils at nearby teammates/enemies—huge on 24p/100p servers. `anim_3wayblend 1` (`public/bone_setup.cpp:2073-2090`) uses 3-way barycentric blending (3 `CalcAnimation` calls) instead of 4-way bilinear (4 `CalcAnimation` + 3 `BlendBones` calls). |
-| **Audio Room-DSP Raycasts** | `dsp_room 0`, `dsp_automatic 0`, `dsp_water 0`, `dsp_slow_cpu 1`, `dsp_enhance_stereo 0` | `dsp_room` is `FCVAR_DEMO` (NOT cheat!). Setting it to `0` makes `DSP_CheckDspAutoEnabled()` (`engine/audio/private/snd_dsp.cpp:6165`) return `false`, short-circuiting `DAS_CheckNewRoomDSP()` (`engine/audio/private/snd_dma.cpp:4082-4114`) and eliminating **`~183,079` `BoxTrace` spatial raycasts** per demo with zero effect on stereo positioning or audio latency. |
-| **Shadow & Flashlight Culling** | `r_shadows 0`, `r_shadowrendertotexture 0`, `r_shadowmaxrendered 0`, `cl_blobbyshadows 1`, `r_flashlightdepthtexture 0`, `r_flashlightmodels 0`, `r_flashlightnodraw 1`, `r_flashlightupdatedepth 0`, `r_flashlightrenderworld 0`, `r_flashlightrendermodels 0`, `r_flashlightrender 0`, `r_flashlightculldepth 0` | `cl_blobbyshadows 1` activates `WillParentRenderBlobbyShadow()` (`game/client/clientshadowmgr.cpp:2824-2839`), skipping separate shadows for child renderables. The `r_flashlight*` flags (`engine/shadowmgr.cpp:116-123`) are non-cheat and disable projected-texture depth/render hooks. |
-| **Lightcache, Occlusion & LOD** | `r_worldlights 0`, `r_worldlightmin 999999`, `r_ambientboost 0`, `r_lightaverage 0`, `r_maxdlights 0`, `r_occlusion 0`, `r_fastzreject 0`, `r_fastzrejectdisp 0`, `r_rootlod 2`, `r_staticprop_lod 4`, `r_lod 6` | `r_worldlightmin 999999` (`engine/lightcache.cpp:875,976`, unbounded non-cheat) skips world-light intensity scoring and `TraceRay` visibility tests in `AddStaticLighting`. `r_lod 6` (unbounded `sv_cheats 0`) drops players to their lowest skeleton LOD—cutting blended bones **Pyro `38→26`, Medic `39→20`, Heavy `23→17`, Scout `31→23`** (`+10.5 FPS` avg / `+20` 0.1% low vs `r_lod 2`; optional toggle). `r_occlusion 0` saves `0.030 ms/f` (`+1.5%` solo) by disabling CPU software occlusion tests (`COcclusionSystem::IsOccluded`), and `r_fastzreject 0` removes an extra world Z-prepass when GPU load is ~30%. |
-| **Detail Props, Ropes & Flat Shading** | `alias detail_props_override detail_props_none`, `r_drawdetailprops 0`, `cl_phys_props_enable 0`, `r_propsmaxdist 0`, `lod_TransitionDist -1`, `rope_* 0`, `mat_bumpmap 0`, `mat_specular 0`, `mat_phong 0`, `mat_reducefillrate 1`, `mat_disable_fancy_blending 1` | **100-player `pl_thundermountain` discovery**: `pl_barnblitz` has no grass detail props, so `mastercomfig`'s `run_game_overrides` silently running `detail_props_override → detail_props_full` (`r_drawdetailprops 1; cl_detaildist 8592`) on every class spawn went unnoticed until `pl_thundermountain` triggered **`181,000,000` `CDetailObjectSystem::EnumerateLeaf` calls (`3,331/frame`, `game/client/detailobjectsystem.cpp:2710`)**, burning **`0.545 ms/f` (`20.8%` of the entire frame!)**. Aliasing `detail_props_override` eliminates all `0.545 ms/f` cleanly, alongside physics props, ropes, and global bump/specular/phong passes. |
-| **Cleanmaxx Clarity & Decals** | `r_renderoverlayfragment 0`, `r_decals 0`, `mp_decals 0`, `r_drawmodeldecals 0`, `r_drawbatchdecals 0`, `r_decalstaticprops 0`, `pyro_vignette 0`, `pyro_dof 0`, `mat_colorcorrection 0`, `mat_motion_blur_enabled 0`, `r_dynamic 0`, `muzzleflash_light 0`, `r_drawflecks 0`, `cl_ejectbrass 0`, `cl_show_splashes 0`, `cl_burninggibs 0`, `tf_particles_disable_weather 1`, `cl_notifications_show_ingame 0`, `tf_contract_* 0`, `cl_disablehtmlmotd 1`, `hud_achievement_count 0` | Kills `DispInfo_DrawDecals`, `info_overlay` map grime (optional: set `r_renderoverlayfragment 1` if you want cap-zone floor lines—Pack 4 still blanks stains/posters selectively!), dynamic muzzle lights, brass/flecks/splashes/weather, and contract/notification HUD overhead. |
+Stack v11 trims `autoexec_fps_overrides.cfg` down to **only verified, non-redundant deltas beyond vanilla `mastercomfig 9.100.1 low`** (combined solo gain on `sbmrk24.dem`: **`+35.64 FPS` / `+6.5%`**, `545.28 → 580.93 FPS`, 1% low `+6.2%`, 0.1% low `+4.3%`):
 
----
-
-## 10. Dead Ends, Source Myths & Lessons Learned
-
-Reading `tf2_src` and running paired `--vprof` A/B benchmarks disproved several common TF2 optimization myths and revealed subtle pitfalls worth documenting:
-
-1. **Myth: "`anim_3wayblend 0` boosts FPS."**
-   - **Fact**: In `public/bone_setup.cpp:2073-2090`, `!anim_3wayblend.GetBool()` executes **4** `CalcAnimation()` + **3** `BlendBones()` calls (bilinear interpolation), whereas `anim_3wayblend 1` executes **3** `CalcAnimation()` calls (barycentric triangle interpolation). **`anim_3wayblend 1` is strictly faster.**
-2. **Myth: "`r_threaded_client_shadow_manager 1` multithreads shadows."**
-   - **Fact**: In `game/client/clientshadowmgr.cpp:4008`, Valve literally commented it out:
-     ```cpp
-     m_bThreaded = false;//( r_threaded_client_shadow_manager.GetBool() && g_pThreadPool->NumIdleThreads() );
-     ```
-     The ConVar is a complete no-op.
-3. **Myth: "`r_shadows 0` completely stops `CClientShadowMgr` CPU work."**
-   - **Fact**: `CClientShadowMgr::ComputeShadowTextures()` checks `r_shadows == 0` (`clientshadowmgr.cpp:4005`), **but** `CClientShadowMgr::PreRender()` (`line 2871`) and `UpdateShadow()` (`line 3080`) still execute bookkeeping for tracked shadows. That is why setting `STUDIOHDR_FLAGS_DO_NOT_CAST_SHADOWS` in MDLs + `cl_blobbyshadows 1` still saves measurable CPU time.
-4. **Pitfall: Using `$alpha 0` to hide full-screen status overlays.**
-   - **Fact**: `CRender::ViewDrawFade()` (`engine/gl_rmain.cpp:936`) calls `pFadeMaterial->AlphaModulate(...)`, overriding `$alpha 0` and blinding the screen solid white. Always use **`$no_draw 1`** (`materialsystem/cmaterial.cpp:3065`) on `UnlitGeneric`.
-5. **Pitfall: Shifting `mstudiobodyparts_t::base` alone to prevent headless Pyros.**
-   - **Fact**: Client-side `RecalculatePlayerBodygroups()` calls `FindBodygroupByName("head")` and writes `1 * base` into `m_nBody` regardless of `base`. And mutating the `"head"` string bytes breaks `pyro.mdl`'s shared attachment[0]. Advancing `sznameindex += 1` + shifting `base` fixes both cleanly.
-6. **Pitfall: Rewriting `skybox/*.vmt` to strip keys.**
-   - **Fact**: `Sky_HDR_DX9` (`materialsystem/stdshaders/sky_hdr_dx9.cpp:65`) relies on `$hdrbasetexture`; modifying sky VMTs causes crashes/broken skies. Flatten skybox VTFs only.
-7. **Pitfall: Separate `$selfillummask` texture on brightskin players.**
-   - **Fact**: Doubling texture binds per player drawcall cost **`-3.84 FPS`** on `swift.dem`. Packing the glow weight into DXT5 `$basetexture` alpha yields the exact same visual look with 1 bind.
-8. **Pitfall: Leaving `water=ultra` or `props=ultra` in `mastercomfig`'s `modules.cfg` without locking override aliases.**
-   - **Fact**: `mastercomfig`'s `run_game_overrides` re-executes `cheap_water_override` and `detail_props_override` on map load/class spawn, silently stomping `autoexec.cfg`—cutting 0.1% lows by `42%` on `koth_suijin` (`CAboveWaterView`) and costing `0.545 ms/f` (`20.8%` of the frame) on `pl_thundermountain` (`CDetailObjectSystem::EnumerateLeaf`) unless both aliases are locked in `overrides/autoexec.cfg`.
-9. **Myth: "Lowering resolution or `mat_picmip` fixes TF2 FPS on modern GPUs."**
-   - **Fact**: Dropping `mat_viewportscale 0.25` (1/16th pixel count!) gained only **`+0.6%`** (`562.89 → 566.22 FPS`, `exp-01`), and `mat_picmip 0` (`exp-04`), `phong=off` (`exp-06`), decorative props (`exp-13`), and soundscripts (`exp-14`) all measured `<0.8%` / noise. TF2 is ~99% CPU-bound on modern GPUs.
-10. **Myth: "More `-threads` or `mat_queue_mode 0` improves TF2 frame pacing."**
-    - **Fact**: Setting `-threads 6` + `r_queued_*` on baseline **regressed** FPS by **`-1.7%`** (`562.89 → 553.29 FPS`, `exp-02`) from worker-thread contention. Meanwhile `mat_queue_mode 0` lost **`-171.7 FPS`** vs `mat_queue_mode 2` (`1,640.72` vs `1,812.37 FPS`, `exp-41`)—confirming `mat_queue_mode 2` is essential.
-11. **Pitfall: Changing `mstudiobodyparts_t::nummodels` inside `.mdl` files.**
-    - **Fact**: Setting `nummodels = 1` without regenerating matching `.dx90.vtx` files crashes `studiorender.so` (`exp-30f`). Keep `nummodels` untouched and use `sznameindex + 1` + `base` shift instead.
-12. **Rejected Trade-off: `mat_forcehardwaresync 0`.**
-    - **Fact**: Allowing the CPU to queue buffered frames ahead of the GPU can inflate average FPS slightly (`+3.9 FPS` in `exp-05`), but adds input-to-photon latency. Never enabled in this pack.
+| ConVar | `mc low` Value | Pack v11 Value | Isolated Measured Impact (`tf2bench`) | Exact `tf2_src` Citation & Mechanism |
+|---|---|---|---|---|
+| `r_shadows` | `1` (`shadows=low`) | **`0`** | **`+18.87 FPS` (`+3.5%`)** on `sbmrk24` (`545.3 → 564.2`, 1% low `+3.8%`) | Early-outs `ComputeShadowTextures()` ([`clientshadowmgr.cpp:4005`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/clientshadowmgr.cpp#L4005)) and `CShadowMgr::RenderShadows()` ([`shadowmgr.cpp:1316, 1866`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/shadowmgr.cpp#L1866)). VPROF confirmed `CShadowMgr::RenderShadows` dropped `0.0311 → 0.0002 ms/f` (halving `DrawWorld`: `0.0644 → 0.0323 ms/f`), while `0.0305 ms/f` remained in `CClientShadowMgr::PreRender` ([`clientshadowmgr.cpp:2871, 3080`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/clientshadowmgr.cpp#L2871)) until Package 1+2's `DO_NOT_CAST_SHADOWS` trimmed it to `0.0249 ms/f`. |
+| `anim_3wayblend` | `0` | **`1`** | **`+8.92 FPS` (`+1.6%`)** on `sbmrk24` (`545.3 → 554.2`, 1% low `+2.0%`) | Undoes `mastercomfig low`'s slower `0`! In [`public/bone_setup.cpp:2073-2114`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/public/bone_setup.cpp#L2073-L2114), `0` runs 4 `CalcAnimation` + 3 `BlendBones` (bilinear), whereas `1` runs 3 `CalcAnimation` + 2 `BlendBones` (or 2+1 on the diagonal). *Nuance*: `FCVAR_REPLICATED` (`line 1845`) blocks client edits while connected to a server (`engine/cvar.cpp:547-563`), so online servers already run Valve's default `1`, while `mastercomfig`'s `0` hurts local demos/practice unless reverted. |
+| `r_occlusion` | `1` *(default)* | **`0`** | **`+6.77 FPS` (`+1.2%`)** on `sbmrk24` (`545.3 → 552.1`) | `COcclusionSystem::IsOccluded()` ([`engine/OcclusionSystem.cpp:2700-2701`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/OcclusionSystem.cpp#L2700-L2701)) returns `false` immediately, dropping `COcclusionSystem::IsOccluded` from `0.0283 → 0.0000 ms/f` in VPROF. |
+| `r_WaterDrawRefraction` + `tf_water_resolution` | `1` / `128` (`water=low`) | **`0` / `32`** | **`+9.40 FPS` (`+1.8%`)** on `suijin.dem` (`528.6 → 538.0`, 1% low `+5.3`) | With `r_WaterDrawReflection 0` (already in `mc low`), setting `r_WaterDrawRefraction 0` completes `info.m_bCheapWater = true` in `DetermineWaterRenderInfo()` ([`game/client/viewrender.cpp:2494-2524`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/viewrender.cpp#L2494-L2524)), skipping `m_RefractionView` (`viewrender.cpp:5782-5791`). Equivalent to `water=very_low` in `modules.cfg`. (`tf_water_resolution` is a post-2020 live TF2 ConVar.) |
+| `r_staticprop_lod` | `-1` | **`4`** | **`+5.55 FPS` (`+1.0%`)** on `sbmrk24` (`545.3 → 550.8`) | Unlike `r_lod`, `r_staticprop_lod` ([`engine/l_studio.cpp:2803, 2818-2822`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/l_studio.cpp#L2803-L2822)) has **no `CheckVarRange` clamp** and overrides static-prop LOD cleanly (clamped internally to `m_NumLODs - 1`). |
+| `r_decals` / `mp_decals` | `1` / `1` | **`0` / `0`** | **`+4.09 FPS` (`+0.7%`)** on `sbmrk24` (0.1% low `+3.2`) | `mc low`'s `1` still passes `if (r_decals.GetInt())` ([`engine/servermsghandler.cpp:742`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/servermsghandler.cpp#L742)), running `DecalShoot` → `R_DecalAlloc` slot-0 eviction + BSP/displacement polygon clipping on every shot. `0` skips decal creation and empties `DispInfo_DrawDecals` ([`engine/disp_interface.cpp:998`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/disp_interface.cpp#L998)). Comment out if you want sprays/bullet holes. |
+| `r_worldlightmin` | `0.0004` | **`999999`** | `+1.07 FPS` *(within noise on `pl_barnblitz`)* | Short-circuits `VectorNormalize` and `TraceRay` inside `LightIntensityAndDirectionAtPointOld()`/`New()` ([`engine/lightcache.cpp:875, 976`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/lightcache.cpp#L875), called from `AddStaticLighting()` at `line 1822`) *before* `r_worldlights 0` is even checked (`line 1407`). Also used by `mastercomfig destitute`. |
+| `r_drawbatchdecals` + `r_flashlightculldepth` | `0` / `0` *(inverted in `mc low`!)* | **`1` / `1`** | Reverts two inverted `mc low` cvars | Restores decal batching (`R_DrawDecalsAll` vs slower `R_DrawDecalsAllImmediate`, [`engine/r_decal.cpp:2862-2883`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/r_decal.cpp#L2862-L2883)) and flashlight occluder backface culling ([`engine/shadowmgr.cpp:1715-1732`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/shadowmgr.cpp#L1715-L1732)). |
+| `cl_notifications_show_ingame`, `tf_contract_*`, `hud_achievement_count*` | `1` / `1,2` / `8,3` | **`0`** | `+1.63 FPS` *(clarity / zero overhead)* | Disables popup notifications, contract trackers, and achievement HUD—explicitly including **`hud_achievement_count_engineer 0`**, which fixes the Engineer bypass at [`game/client/tf/tf_hud_achievement_tracker.cpp:15, 65-68`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/tf/tf_hud_achievement_tracker.cpp#L15). |
+| `r_lod` *(commented choice)* | `-1` *(with `r_rootlod 2`)* | **`-1` (default)** vs `2` | **`-1` wins 0.1% low (`+8.9 FPS`)**; `2` wins avg (`+2.5 FPS`) | Live TF2 clamps `r_lod` to `[-1, 2]` on `sv_cheats 0` ([`engine/l_studio.cpp:4772-4775`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/l_studio.cpp#L4772-L4775)). With `r_rootlod 2`, `r_lod -1` ([`l_studio.cpp:2308-2353`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/l_studio.cpp#L2308-L2353)) lets distant mercs drop to LOD 3–6 (`354.1` vs `345.1` 0.1% low on Full Stack v11!), whereas `r_lod 2` pins every model at LOD 2 forever to save `ComputePixelWidthOfSphere()`. |
 
 ---
 
-## 11. Benchmarking Methodology, Isolated Ablations & VPROF Breakdown
+## 10. ConVars & Tweaks We Audited and Cut (Zero Config-Dump Policy)
 
-All numbers in [`README.md`](README.md) were measured on **Gentoo Linux (`x86_64`, Ryzen 7 7800X3D, RX 9070 XT)** at native **2560×1440** with `mat_forcehardwaresync 1` and real low-latency PipeWire audio mixing, using [`tf2bench`](https://github.com/Naxeron/tf2bench):
+Every item below was either shipped in earlier versions of this pack or circulates widely in TF2 FPS configs—and was **cut** after auditing `tf2_src` and running isolated `tf2bench` tests:
 
-- **Paired `--vprof` A/B runs**: Used during discovery to pinpoint exact C++ function self-time, call counts, and peak spikes (`_Host_RunFrame`, `ApplySchemeSettings`, `Mat_ThreadedEndframe`, `MaintainSequenceTransitions`, `CAboveWaterView`, `DAS_CheckNewRoomDSP`).
-- **2-pass un-instrumented live-install runs**: Used for final headline FPS/frametime verification without VPROF instrumentation overhead.
-- **Demo suite**:
-  - `sbmrk24.dem` (`pl_barnblitz`, 24p benchmark baseline)
-  - `sbmrk.dem` (`pl_thundermountain`, 100p extreme CPU stress test)
-  - `suijin.dem` (`koth_suijin`, live 2026 EU Casual worst-case PVS + water)
-  - `swift.dem` (`pl_swiftwater_final1`, live 2026 EU Casual 24p Payload)
-  - Live 2026 EU Casual "boss" windows (60 s worst-case teamfights): `pl_embargo`, `pl_patagonia`, `pl_citadel`
+1. **4 Completely Dead `r_flashlight*` ConVars (Zero Reads in `tf2_src`)**:
+   - `r_flashlightnodraw 1` ([`engine/shadowmgr.cpp:116`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/shadowmgr.cpp#L116)), `r_flashlightupdatedepth 0` (`line 118`), `r_flashlightrenderworld 0` (`line 120`), `r_flashlightrendermodels 0` (`line 121`, [`engine/gl_rsurf.cpp:1852`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/gl_rsurf.cpp#L1852)): literally defined and **never read anywhere in the entire TF2 codebase**. Cut completely.
+2. **3 Inverted / Strictly Slower ConVars**:
+   - **`r_drawbatchdecals 0`**: Does **not** disable decals! In [`engine/r_decal.cpp:2862-2883`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/r_decal.cpp#L2862-L2883), `0` disables batching and falls back to slower immediate-mode `R_DrawDecalsAllImmediate`. Measured with decals active (`r_decals 2048; mp_decals 200`): `r_drawbatchdecals 0` ran **`543.89 FPS`** vs **`545.60 FPS`** for `1` (`-1.71 FPS` regression). Reverted to `1`.
+   - **`r_flashlightculldepth 0`**: In [`engine/shadowmgr.cpp:1715-1732`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/shadowmgr.cpp#L1715-L1732), `0` **disables backface culling** of flashlight shadow occluders, adding *more* surfaces to `m_OccluderBuckets`. Reverted to `1`.
+   - **`rope_averagelight 0`**: In [`game/client/c_rope.cpp:2046-2064`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/c_rope.cpp#L2046-L2064), `if (!rope_averagelight.GetInt())` executes an **extra** 6-face `Length()` + `VectorNormalize()` loop per rope node (even at rope init `line 1902` when ropes aren't drawn!). Removed (default is `1`).
+3. **Xbox 360-Only Dead Code on PC**:
+   - **`r_fastzrejectdisp 0`** ([`engine/gl_rsurf.cpp:127, 2013-2040`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/gl_rsurf.cpp#L2013-L2040)): wrapped strictly in `#ifdef _X360` and already defaults to `"0"`. Cut.
+4. **Live `sv_cheats 0`-Clamped `r_lod 6`**:
+   - Live 2026 TF2 (`build 27330496`) enforces `CheckVarRange_r_lod()` ([`engine/l_studio.cpp:4772-4775`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/l_studio.cpp#L4772-L4775) ← `CheckSpecialCheatVars()`, [`engine/host.cpp:2755, 2766`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/host.cpp#L2755)) every frame, printing `sv_cheats=0 prevented changing r_lod outside of the range [-1,2] (was 6)` and clamping it straight back to `2`! Cut from default config; kept `r_lod -1` (`+8.9 FPS` higher 0.1% low on Full Stack v11).
+5. **64 Redundant ConVars Already Identical to Vanilla `mastercomfig 9.100.1 low` + Non-Persistent/Shadowed ConVars**:
+   - Removed 64 duplicate cvars (`r_flex`, `r_eyes`, `mat_bumpmap`, `mat_phong`, `r_worldlights`, `rope_*`, `dsp_*`, `tf_clientsideeye_lookats`, etc.) that `mastercomfig low` already sets identically, plus shadowed/non-persistent commands:
+     - `cl_detaildist 0` / `cl_detailfade 0`: unreachable when `r_DrawDetailProps 0` ([`detailobjectsystem.cpp:2246, 2761`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/detailobjectsystem.cpp#L2761)).
+     - `r_cheapwaterstart 0` / `r_cheapwaterend 0.1`: `CON_COMMAND`s ([`viewrender.cpp:193, 208`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/viewrender.cpp#L193)), already reset to `0.0 / 0.1` in `LevelInit()` (`lines 932-933`), overwritten on connect by `C_WaterLODControl` ([`C_WaterLODControl.cpp:47-51`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/C_WaterLODControl.cpp#L47-L51)), and bypassed when `r_WaterDrawReflection 0; r_WaterDrawRefraction 0`.
+     - `r_waterforcereflectentities 0`, `r_propsmaxdist 0`, `r_shadowmaxrendered 0`, `dsp_automatic 0`: default `0` or unreachable under their parent switches.
+   - *(Note on `dsp_room` & `dsp_spatial`: both are already `0` in `mastercomfig low`, though any map `env_soundscape` with `"dsp" "1"` calls `CEngineSoundClient::SetRoomType()` at [`engine/EngineSoundClient.cpp:375-379`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/EngineSoundClient.cpp#L375-L379) and flips `dsp_room` back to `1` mid-match unless soundscapes are stripped; if not using `mastercomfig low`, set `dsp_spatial 0` too so `SND_SetSpatialDelays()` at [`engine/audio/private/snd_dma.cpp:2469-2472`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/engine/audio/private/snd_dma.cpp#L2469-L2472) stops firing per-frame wall traces.)*
+6. **Other Debunked Source Myths**:
+   - **`r_threaded_client_shadow_manager 1`**: Literally commented out by Valve in [`game/client/clientshadowmgr.cpp:4008`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/clientshadowmgr.cpp#L4008): `m_bThreaded = false;//( r_threaded_client_shadow_manager.GetBool() ... );`.
+   - **Lowering resolution / `mat_viewportscale` on modern GPUs**: Dropping to `mat_viewportscale 0.25` (1/16th pixels!) gained only `+0.6%` (`exp-01`).
+   - **Adding `-threads 6` or disabling `mat_queue_mode 2`**: `-threads 6` regressed FPS by `-1.7%` (`exp-02`), and `mat_queue_mode 0` lost `-171.7 FPS` vs `mat_queue_mode 2` (`exp-41`).
 
-### Isolated Per-Module Ablation (`sbmrk24.dem`, Native 1440p, `mat_forcehardwaresync 1`)
+---
 
-Each layer tested **individually** over the already-optimized `mastercomfig 9.100.1` baseline (`exp-00`), before combining them into the daily-driver stack:
+## 11. Complete Isolated Ablation Tables & VPROF CPU Budget Breakdown
 
-| Exp | Isolated Layer Tested | Avg FPS | vs Base | 1% Low | 0.1% Low | p99 ms | Max ms |
+**Test Rig & Strict Isolation Protocol**:
+- **Hardware / OS**: Gentoo Linux (`x86_64`), Ryzen 7 7800X3D, RX 9070 XT, native `2560×1440`, `mat_forcehardwaresync 1`, real PipeWire RT audio (`snd_mixahead 0.025`).
+- **Control Baseline**: Pristine official `mastercomfig-base.vpk` (`9.100.1`), `preset=low`, `fpscap=unlimited`, **zero** custom `modules.cfg` overrides, **zero** addons (no `no-soundscapes`), **stock Valve HUD**, pristine stock Valve `.pcf` particles mounted via `-insert_search_path`. Baseline 2-pass repeatability on `sbmrk24.dem`: **`545.28` vs `545.29 FPS`** (`0.002%` spread; launch-to-launch noise floor across 3 baseline-equivalent launches: `±0.5%`).
+
+### 11.1 Isolated Asset & Package Ablations on `sbmrk24.dem` (`pl_barnblitz`, 24p)
+
+Every row below tests **only that single package or sub-feature** on top of vanilla `mastercomfig 9.100.1 low`:
+
+| Isolated Layer Tested | Passes | Avg FPS | vs Base | 1% Low | 0.1% Low | p99 ms | Max ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Vanilla `mastercomfig 9.100.1 low` (Stock HUD)** | 2 | **`545.28`** | — | `270.8` | `215.2` | `3.365` | `9.414` |
+| **Package 3: Clean-Comp DMX-GC'd Particles** *(full)* | 2 | **`620.93`** | **`+75.65 (+13.9%)`** | **`312.2`** | **`253.6`** | **`2.933`** | `9.161` |
+| ↳ *3a. Clutter PCFs only (`91` PCFs)* | 1 | `582.07` | `+36.79 (+6.7%)` | `292.0` | `227.9` | `3.102` | `9.701` |
+| ↳ *3b. Clean-Comp Combat PCFs only (`43` PCFs)* | 1 | `579.58` | `+34.30 (+6.3%)` | `291.8` | `238.7` | `3.151` | `9.179` |
+| **Package 2: Player/Weapon MDLs + VMTs** *(full)* | 2 | **`603.59`** | **`+58.31 (+10.7%)`** | **`307.3`** | **`236.8`** | **`2.946`** | `9.000` |
+| ↳ *2c. `STUDIO_SNAP` + 0 fade/IK rules (`11,023` seqs)* | 1 | `571.42` | `+26.14 (+4.8%)` | `285.6` | `223.3` | `3.175` | `9.132` |
+| ↳ *2f. Stripped Model/Player VMTs (`1,413` VMTs)* | 1 | `564.42` | `+19.14 (+3.5%)` | `283.0` | `222.5` | `3.210` | `9.099` |
+| ↳ *2b. Zero Player IK Chains (`184` cleared)* | 1 | `563.51` | `+18.22 (+3.3%)` | `282.9` | `224.6` | `3.223` | `9.235` |
+| ↳ *2a. Zero Flexes + Jiggle/Proc Bones* | 1 | `554.33` | `+9.05 (+1.7%)` | `274.7` | `217.4` | `3.309` | `9.916` |
+| ↳ *2d. Dead Bone Bitmask Trim (`95` bones)* | 1 | `552.35` | `+7.06 (+1.3%)` | `272.1` | `214.0` | `3.351` | `9.479` |
+| ↳ *2e. `DO_NOT_CAST_SHADOWS` solo (`r_shadows 1`)* | 1 | `544.56` | `-0.72 (-0.1%)` | `269.5` | `215.6` | `3.375` | `9.433` |
+| ↳ *2g. `$no_draw 1` Effects/Overlays (`57` VMTs)* | 1 | `545.13` | `-0.15 (-0.0%)` | `270.6` | `213.9` | `3.371` | `9.512` |
+| **Package 1: Ultra 0-BP Null Cosmetics/Gibs** | 2 | **`600.19`** | **`+54.90 (+10.1%)`** | **`310.3`** | **`240.7`** | **`2.942`** | `9.449` |
+| **Package 4: Quake Flat World/Props/Skybox** *(full)* | 2 | **`548.07`** | `+2.79 (+0.5%)` | `270.6` | `211.9` | `3.348` | `9.265` |
+| ↳ *4a. Stripped World/Prop VMTs only* | 1 | `546.35` | `+1.07 (+0.2%)` | `270.3` | `213.8` | `3.355` | `9.577` |
+| ↳ *4b. `4×4` DXT1 Flat VTFs only* | 1 | `548.57` | `+3.28 (+0.6%)` | `273.9` | `217.6` | `3.314` | `10.026` |
+| **Package 5b (`technohud` control → Lean `technohud`)** | 1 | `550.59 →` **`564.92`** | **`+14.33 (+2.6%)`** | `272.3 →` **`279.1`** | `203.4 →` **`223.9`** | `3.309 → 3.264` | **`13.46 → 9.94`** |
+| **Package 6: Quake Brightskins (on top of Pack 2)** | 2 | `603.59 →` **`603.59`** | **`+0.00 (0.0%)`** | `304.7` | `235.3` | `2.955` | `9.138` |
+| **Clean Audited ConVars Alone (`autoexec_fps_overrides`)** | 2 | **`580.93`** | **`+35.64 (+6.5%)`** | **`287.5`** | **`224.3`** | **`3.152`** | `9.152` |
+| **Combined Full Stack v11 (`r_lod -1`, Stock HUD `181`)** | 2 | **`829.33`** | **`+284.05 (+52.1%)`** | **`457.0`** | **`354.1`** | **`1.975`** | **`8.771`** |
+| **Combined Full Stack v11 (`r_lod 2`, Stock HUD `181`)** | 2 | **`831.84`** | **`+286.56 (+52.6%)`** | `454.8` | `345.1` | `1.972` | `8.889` |
+
+*(Note: The remaining `8.77 ms` max spike on `sbmrk24.dem` with `match_hud=on` is a single legitimate player-join TeamStatus resize (`ghost of lockout connected` → `ApplySchemeSettings` `4.20 ms` once); setting `match_hud=off` eliminates that spike down to `~3.7 ms`.)*
+
+### 11.2 Isolated Fresh-Launch ConVar Ablations Beyond `mastercomfig 9.100.1 low` (`sbmrk24.dem`)
+
+| Isolated ConVar Test | Passes | Avg FPS | vs Base (`545.28`) | 1% Low | 0.1% Low | p99 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| `r_shadows 0` *(vs `mc low`'s `1`)* | 2 | **`564.15`** | **`+18.87 (+3.5%)`** | **`281.2`** | **`220.6`** | **`3.220`** |
+| `anim_3wayblend 1` *(vs `mc low`'s `0`)* | 2 | **`554.20`** | **`+8.92 (+1.6%)`** | **`276.2`** | `216.6` | **`3.285`** |
+| `r_occlusion 0` *(vs default `1`)* | 2 | **`552.06`** | **`+6.77 (+1.2%)`** | `272.2` | `214.5` | `3.341` |
+| `r_staticprop_lod 4` *(vs `-1`)* | 1 | `550.84` | `+5.55 (+1.0%)` | `271.9` | `213.2` | `3.356` |
+| `r_lod 2` *(vs `-1` on vanilla)* | 1 | `550.59` | `+5.30 (+1.0%)` | `274.1` | `216.5` | `3.308` |
+| `r_decals 0; mp_decals 0` *(vs `1`)* | 1 | `549.37` | `+4.09 (+0.7%)` | `273.4` | `218.4` | `3.332` |
+| `cl_notifications_* / tf_contract_* / hud_achievement_* 0` | 1 | `546.92` | `+1.63 (+0.3%)` | `270.5` | `213.9` | `3.368` |
+| `r_worldlightmin 999999` *(vs `0.0004`)* | 1 | `546.35` | `+1.07 (+0.2%)` | `273.3` | `216.1` | `3.340` |
+| **Combined Clean ConVars Alone** | 2 | **`580.93`** | **`+35.64 (+6.5%)`** | **`287.5`** | **`224.3`** | **`3.152`** |
+| *Myth test*: `r_decals 2048; r_drawbatchdecals 1` vs `0` | 1 | `545.60 → 543.89` | **`-1.71 (-0.3%)`** | `270.9 → 272.7` | `214.0 → 215.3` | `3.37 → 3.36` |
+
+### 11.3 VPROF Main-Thread CPU Budget Breakdown (`ms/frame` on `sbmrk24.dem`)
+
+| Engine Scope (`ms` / real frame) | Vanilla `mc low` | Pack 1 | Pack 2 | Pack 3 | Pack 4 | `r_shadows 0` | **Full Stack v11** | Total Cut |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Total `CEngine::Frame`** | **`1.6434`** | `1.4961` | `1.4917` | `1.4355` | `1.6299` | `1.5873` | **`1.0971`** | **`-33.2%`** |
+| `CViewRender::RenderView` (inc) | `0.9134` | `0.8057` | `0.8247` | `0.8803` | `0.9064` | `0.8610` | **`0.6057`** | **`-33.7%`** |
+| `C_BaseAnimating::SetupBones` (inc) | `0.3794` | `0.3294` | `0.2732` | `0.3022` | `0.3785` | — | **`0.1599`** | **`-57.9%`** |
+| ↳ `StandardBlendingRules` (inc) | `0.2295` | `0.1925` | `0.1689` | `0.2018` | `0.2292` | — | **`0.1054`** | **`-54.1%`** |
+| ↳ `MaintainSequenceTransitions` (inc) | `0.0356` | `0.0311` | **`0.0011`** | `0.0310` | `0.0359` | — | **`0.0007`** | **`-98.0%`** |
+| ↳ `BuildTransformations` (inc) | `0.1218` | `0.1136` | `0.0889` | `0.0767` | `0.1217` | — | **`0.0462`** | **`-62.1%`** |
+| `C_BaseAnimating::DrawModel` (inc) | `0.2647` | `0.2000` | `0.1873` | `0.3059` | `0.2638` | — | **`0.1491`** | **`-43.7%`** |
+| `ParticleMgr()->Simulate` (inc) | `0.2244` | `0.2182` | `0.1823` | **`0.0689`** | `0.2236` | — | **`0.0466`** | **`-79.2%`** |
+| ↳ `CParticleCollection::Simulate` | `0.0879` | `0.0880` | `0.0808` | **`0.0057`** | `0.0881` | — | **`0.0052`** | **`-94.1%`** |
+| `CNewParticleEffect::DrawModel` | `0.0713` | `0.0709` | `0.0723` | **`0.0067`** | `0.0710` | — | **`0.0070`** | **`-90.2%`** |
+| `GenerateSortedIndexList` | `0.0247` | `0.0245` | `0.0248` | **`0.0005`** | `0.0245` | — | **`0.0005`** | **`-98.0%`** |
+| `DrawWorld` (inc) | `0.0644` | `0.0595` | `0.0636` | `0.0606` | `0.0625` | **`0.0323`** | **`0.0321`** | **`-50.2%`** |
+| `CShadowMgr::RenderShadows` | `0.0311` | — | — | — | — | **`0.0002`** | **`0.0000`** | **`-100%`** |
+| `CClientShadowMgr::PreRender` | `0.0505` | `0.0414` | `0.0485` | `0.0473` | `0.0484` | `0.0305` | **`0.0249`** | **`-50.7%`** |
+| `COcclusionSystem::IsOccluded` | `0.0283` | `0.0285` | `0.0286` | `0.0272` | `0.0281` | — | **`0.0000`** | **`-100%`** |
+
+### 11.4 Live 2026 EU Casual Map Validation (Vanilla `mastercomfig 9.100.1 low` vs. Stack v11)
+
+| Live 2026 Casual Demo | Configuration | Avg FPS | Gain | 1% Low | 0.1% Low | p99 ms | Max ms |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `exp-00` | Optimized `mastercomfig 9.100.1` baseline | `562.89` | — | `296.4` | `241.4` | `3.07` | `8.08` |
-| `exp-01` | `mat_viewportscale 0.25` (1/16th pixels — CPU-bound proof) | `566.22` | `+0.6%` | `296.8` | `240.4` | `3.05` | `8.00` |
-| `exp-02` | `-threads 6`, `r_queued_*`, `r_dopixelvisibility 0` | `553.29` | **`-1.7%`** | `292.3` | `236.7` | `3.12` | `8.26` |
-| `exp-03` | `r_occlusion 0` solo | `571.38` | `+1.5%` | `298.6` | `238.9` | `3.03` | `8.08` |
-| `exp-19` | Zero-Flex + Zero-Jiggle Player/Weapon MDLs solo | `575.54` | `+2.3%` | `301.4` | `245.1` | `3.02` | `8.19` |
-| `exp-18` | Stripped Model/Player VMTs (keeping `spy_invis`) solo | `599.56` | **`+6.5%`** | `323.8` | `257.3` | `2.81` | `7.98` |
-| `exp-08` | Ultra 0-BP Null Cosmetics solo | `608.25` | **`+8.1%`** | `334.0` | `265.9` | `2.74` | `7.83` |
-| `exp-17` | Clean-Comp DMX-GC'd Particles solo | `619.56` | **`+10.1%`** | `333.4` | `278.4` | `2.76` | **`4.84`** |
-| `exp-21` | Combined Daily-Driver Stack v2 | `736.38` | `+30.8%` | `421.9` | `354.6` | `2.18` | `3.73` |
-| `compare` | Combined Daily-Driver Stack v3 (3-pair randomized A/B) | `816.79` | `+44.8%` | `457.6` | `370.0` | `1.99` | `3.69` |
-| `exp-57` | Combined Daily-Driver Stack v5 (2-pass mean) | **`850.77`** | **`+50.8%`** | **`485.3`** | **`395.8`** | **`1.88`** | **`3.73`** |
+| **`swift.dem`** (`pl_swiftwater_final1`, 114 s, 2-pass) | Vanilla `mc low` | `535.91` | — | `320.2` | `260.6` | `2.929` | `9.241` |
+| **`swift.dem`** (2-pass) | Stack v11 (no Pack 6) | `825.86` | `+289.95 (+54.1%)` | `516.8` | `401.3` | `1.792` | `8.624` |
+| **`swift.dem`** (2-pass) | **Stack v11 (+ Pack 6)** | **`830.49`** | **`+294.58 (+55.0%)`** | **`520.1`** | **`408.8`** | **`1.780`** | **`8.492`** |
+| **`suijin.dem`** (`koth_suijin`, 113 s, heavy water) | Vanilla `mc low` (`water=low`) | `528.57` | — | `294.3` | `215.9` | `3.088` | `10.305` |
+| **`suijin.dem`** | ↳ `r_WaterDrawRefraction 0` solo | `537.97` | `+9.40 (+1.8%)` | `299.5` | `220.9` | `3.041` | `10.313` |
+| **`suijin.dem`** | ↳ Pack 2 `$forcecheap 1` water solo | `541.03` | `+12.46 (+2.4%)` | `303.3` | `222.7` | `3.008` | `10.410` |
+| **`suijin.dem`** (2-pass) | **Stack v11** | **`819.35`** | **`+290.78 (+55.0%)`** | **`490.5`** | **`366.2`** | **`1.857`** | **`5.561`** |
+| **`pl_embargo`** (`19602–23562`, 60 s boss) | Vanilla `mc low` | `500.25` | — | `260.3` | `193.1` | `3.167` | `5.913` |
+| **`pl_embargo`** | **Stack v11** | **`731.51`** | **`+231.26 (+46.2%)`** | **`387.8`** | **`255.2`** | **`2.043`** | **`4.331`** |
+| **`pl_patagonia`** (`1848–5808`, 60 s boss) | **Stack v11** *(un-instrumented)* | **`816.99`** | — | **`477.6`** | **`284.2`** | **`1.807`** | **`5.829`** |
+| **`pl_citadel`** (`74712–78672`, 60 s boss) | **Stack v11** *(un-instrumented)* | **`813.38`** | — | **`438.8`** | **`313.3`** | **`2.089`** | **`5.865`** |
 
-### VPROF Main-Thread Budget Breakdown (`CEngine::Frame`, `ms/frame` on `sbmrk24.dem`)
-
-| Engine Scope (`ms` / real frame) | Baseline | Daily v3 | WR v5 (`1,812 FPS`) | WR v10 (`2,131 FPS`) | Total Cut |
-|---|---:|---:|---:|---:|---:|
-| **Total `CEngine::Frame`** | **`1.617`** | `1.131` | `0.489` | **`0.422`** | **`-73.9%`** |
-| `CViewRender::RenderView` (inc) | `0.625` | `0.418` | `0.140` | **`0.130`** | **`-79.2%`** |
-| `C_BaseAnimating::SetupBones` (inc) | `0.362` | `0.199` | `0.000` | **`0.000`** | **`-100%`** |
-| `ParticleMgr()->Simulate` (inc) | `0.202` | `0.055` | `0.023` | **`0.002`** | **`-99.0%`** |
-| `UpdateClientSideAnimations` (inc) | `0.118` | `0.104` | `0.077` | **`0.070`** | **`-40.7%`** |
-| `Client SimulateEntities` (inc) | `0.095` | `0.088` | `0.071` | **`0.057`** | **`-40.0%`** |
-| `VGui_DrawHud` (inc) | `0.081` | `0.042` | `0.016` | **`0.015`** | **`-81.5%`** |
-| `CClientLeafSystem::PreRender` (self) | `0.068` | `0.072` | `0.024` | **`0.023`** | **`-66.2%`** |
-| `CEngineVGui::Simulate` (inc) | `0.044` | `0.036` | `0.032` | **`0.026`** | **`-40.9%`** |
-| `CClientShadowMgr::PreRender` (self) | `0.035` | `0.028` | `0.020` | **`0.019`** | **`-45.7%`** |
-| `COcclusionSystem::IsOccluded` (self) | `0.030` | `0.000` | `0.000` | **`0.000`** | **`-100%`** |
-
-### Key Daily-Driver Milestones Across Iterations
-
-| Stack Version | Headline Engineering Change | Verified Impact |
-|---|---|---|
-| **Baseline** (`mastercomfig 9.100.1`) | Config-only optimization | `sbmrk24.dem`: `564.16 FPS` avg, `294.2` 1% low, `238.6` 0.1% low, `8.21 ms` max |
-| **Stack v1–v5** | Ultra 0-BP no-hats, 0-IK/flex/jiggle MDLs, DMX-GC'd PCFs, stock flat world/props, `STUDIO_SNAP`, `DAS_CheckNewRoomDSP` off, `r_lod 6`, lean `technohud` | `sbmrk24.dem`: **`850.77 FPS`** (`+50.8%`), **`485.3`** 1% low (`+65%`), **`395.8`** 0.1% low (`+66%`), `3.73 ms` max (`-54%`) |
-| **Stack v6** | Locked `detail_props_override` (killing `181M` grass calls), `tf_clientsideeye_lookats 0`, dead-bone `BONE_USED_BY_BONE_MERGE` trimming (`-7.4%` `StandardBlendingRules`), `anim_3wayblend 1`, `r_worldlightmin` | 100p `sbmrk.dem`: `+110.57 FPS` (`+35.4%` vprof A/B) → **`467.76 FPS`** avg un-instrumented (above 360 Hz in a 100-player server!) |
-| **Stack v7** | Dual-pass `CAboveWaterView` killed, BSP `LUMP_PAKFILE` Pass C across 243 maps, 50% VGUI preload dedup, Medic hose fix | `suijin.dem`: **`+42.3%`** 0.1% low (`212.5 → 302.3` vprof), `843.88 FPS` un-instrumented (`492.4` 1% low) |
-| **Stack v8 / v8.1** | `sznameindex+1` Pyro-head bodygroup fix, Quake brightskins + triangle-exact 2-tone heads + single-bind DXT5 alpha self-illum | `swift.dem`: `+3.84 FPS` recovery over 2-bind `$selfillummask` (`846.48 FPS` avg) |
-| **Stack v9** | Zero-refract `pin_to_sibling` Sniper No-Scope, `$no_draw 1` overlays/glare, surgical zero-smoke explosions / translucent Pyro flames / minimal burning embers, Quake-muted world + matte skybox, neon stickies/pipes/buildings | Zero regression (`845.84 FPS` avg, `353.1` 0.1% low on `swift.dem`) with massive visual clarity upgrade |
-| **Stack v10** | **1440p `CTFTeamStatus` `181/4/1` zero-hitch geometry fix**, full BSP custom-model flattening (`+981` VMTs), `47` BSP `$forcecheap 1` water VMTs, ambient smoke & `pl_embargo` `$no_draw`, `r_flashlight*` cull | **`pl_patagonia` max `-59.1%`** (`14.36 → 5.87 ms`), **`pl_citadel` max `-50.2%`** (`12.68 → 6.31 ms`), **`swift.dem` 0.1% low `+39.8 FPS` → `392.9 FPS`** (above 360 Hz even at the 0.1% tail!) |
+*(Note on `pl_thundermountain` 100-player `sbmrk.dem`: earlier Stack v6 testing also verified `467.76 FPS` avg / `253.3` 1% low / `197.8` 0.1% low — above 360 Hz average in a 100-player server — and caught `mastercomfig`'s `detail_props_override` re-enabling `181M` grass `CDetailObjectSystem::EnumerateLeaf` calls [`detailobjectsystem.cpp:2710`], costing `0.545 ms/f` when `props > low`.)*
 
 ---
 
 ## 12. Bonus: How Far Can `sv_cheats 0` Go? The `2,198 FPS` Theoretical Ceiling
 
-> **Research-only note**: None of the extreme unplayable tricks below are shipped in `tf2-daily-fps-pack`. We ran a separate `sv_cheats 0` "world-record ceiling" study alongside the daily-driver work specifically to map Source's absolute main-thread floor—and several of its safe discoveries (`STUDIO_SNAP`, clearing `STUDIO_LOOPING`, `r_worldlightmin`, `cl_blobbyshadows 1`, `r_fastzreject 0`, `dsp_room 0`, `$no_draw 1` clean overrides) were backported directly into the playable daily-driver pack.
+> **Research-only note**: None of the extreme unplayable tricks below are shipped in `tf2-daily-fps-pack`. We ran a separate `sv_cheats 0` "world-record ceiling" study alongside the daily-driver work specifically to map Source's absolute main-thread floor—and several of its safe discoveries (`STUDIO_SNAP`, clearing `STUDIO_LOOPING`, `r_worldlightmin`, `r_fastzreject 0`, `$no_draw 1`) were backported directly into the playable daily-driver pack.
 
 Using an unmodified TF2 binary with `sv_cheats 0` and real-time MangoHud frame capture on the same 7800X3D + RX 9070 XT:
 
 | Ceiling Tier (`sv_cheats 0`) | Resolution | Benchmark | Avg FPS | 1% Low | 0.1% Low | p99 ms |
 |---|---|---|---:|---:|---:|---:|
-| **Baseline (`mastercomfig 9.100.1`)** | `2560×1440` | `sbmrk24.dem` (24p) | `564.16` | `294.2` | `238.6` | `3.08` |
-| **WR Tier 1 (Native Fullscreen 1440p)** | `2560×1440` | `sbmrk24.dem` (24p) | **`1,548.52`** (`2.74×`) | `876.4` | `685.6` | `1.02` |
-| **WR Tier 2 (Standard 4:3 `640×480`)** | `640×480` | `sbmrk24.dem` (24p) | **`1,605.49`** (`2.85×`) | `891.4` | `691.9` | `0.99` |
-| **WR Tier 3 (v11c 2-Pass Peak)** | `1×1440` | `sbmrk24.dem` (24p) | **`2,194.83`** *(peak `2,198.31`, `3.90×`)* | **`1,196.8`** *(peak `1,202.8`)* | **`862.0`** *(peak `867.3`)* | **`0.72`** |
+| **Vanilla `mastercomfig 9.100.1 low`** | `2560×1440` | `sbmrk24.dem` (24p) | `545.28` | `270.8` | `215.2` | `3.365` |
+| **Playable Daily-Driver Stack v11** | `2560×1440` | `sbmrk24.dem` (24p) | **`829.33–831.84`** (`1.52×`) | `457.0` | `354.1` | `1.975` |
+| **WR Tier 1 (Native Fullscreen 1440p)** | `2560×1440` | `sbmrk24.dem` (24p) | **`1,548.52`** (`2.84×`) | `876.4` | `685.6` | `1.02` |
+| **WR Tier 2 (Standard 4:3 `640×480`)** | `640×480` | `sbmrk24.dem` (24p) | **`1,605.49`** (`2.94×`) | `891.4` | `691.9` | `0.99` |
+| **WR Tier 3 (v11c 2-Pass Peak)** | `1×1440` | `sbmrk24.dem` (24p) | **`2,194.83`** *(peak `2,198.31`, `4.03×`)* | **`1,196.8`** | **`862.0`** | **`0.72`** |
 | **WR Tier 3 (v11c 100-Player Peak)** | `1×1440` | `sbmrk.dem` (100p) | **`1,160.13`** | **`520.7`** | **`376.1`** | **`1.60`** |
 
 Five extra Source Engine mechanics uncovered at the ceiling:
-
-1. **Spatial-Partition & Interpolation-Array Elimination (`c_baseanimating.cpp:1165, 1261-1284`)**:
-   - `C_BaseAnimating::OnNewModel()` sets `EFL_USE_PARTITION_WHEN_NOT_SOLID` whenever `hdr->GetNumAttachments() != 0` (`c_baseanimating.cpp:1165`), keeping non-solid models in the spatial partition tree every frame. Zeroing `numlocalattachments` (`+240`), `numlocalposeparameters` (`+300`), `numbonecontrollers` (`+164`), and `keyvaluesize` (`+316`, skipping `DelayedInitModelEffects()` KeyValues parsing at `c_baseanimating.cpp:1273-1284`) across all `14,682` MDLs cut 100-player `Client Thinks` by **`-34%`** (`0.099 → 0.065 ms/f`) and added **`+113.8 FPS`** on 24p.
-2. **In-Place 0-BP + `STUDIO_ACTIVITY` Model Collapse**:
-   - Setting `STUDIO_ACTIVITY | STUDIO_SNAP` (`public/studio.h:2984`, skipping runtime activity lookups at `public/studio.cpp:1650`), `fps = 0.0`, and `STATIC_PROP` across player models dropped `SetupBones` from `0.203 → 0.000 ms/f` (`-100%`) while preserving multi-sequence weapon/buildable tables to cut console error spam by `99.4%`.
-3. **Zero-Persistence Particle Extinction**:
-   - Retiring all 136 PCFs (`emitters = []`, `initial_particles = 0`) dropped `CParticleMSG::UpdateNewEffects` to `0.000 ms/f` (`0.0` simulated particles/frame).
-4. **Narrow-Frustum Aspect Culling (`-windowed -noborder -w 1 -h 1440` + `fov_desired 20`)**:
-   - TF2's `ScaleFOVByWidthRatio()` (`game/client/view.cpp:1000`) scales horizontal FOV by aspect ratio without a 640px clamp, collapsing horizontal FOV to `0.056°` and cutting `CViewRender::RenderView` from `0.625 → 0.130 ms/f` (`+580 FPS` over native 1440p).
-5. **Thread-Pool Pruning & 7800X3D `prefcore` Affinity**:
-   - Once bones/particles/models are zeroed, `-threads 1`, `r_threaded_particles 0`, `r_queued_* 0`, `studio_queue_mode 0`, and `dxvk.numCompilerThreads=1` eliminate idle worker futex wakeups while keeping `mat_queue_mode 2`. Pinning to the top-4 AMD `prefcore` physical cores (`taskset -c 1,3,5,7`) + `MESA_VK_WSI_PRESENT_MODE=mailbox` (`+49 FPS` in windowed non-direct-scanout mode) hit the **`2,198.31 FPS`** peak (`0.422 ms/f` main thread).
+1. **Spatial-Partition & Interpolation-Array Elimination** ([`c_baseanimating.cpp:1165, 1261-1284`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/c_baseanimating.cpp#L1165)): `OnNewModel()` sets `EFL_USE_PARTITION_WHEN_NOT_SOLID` whenever `hdr->GetNumAttachments() != 0`; zeroing `numlocalattachments`, `numlocalposeparameters`, `numbonecontrollers`, and `keyvaluesize` across all `14,682` MDLs cut 100p `Client Thinks` by `-34%` and added `+113.8 FPS` on 24p.
+2. **In-Place 0-BP + `STUDIO_ACTIVITY` Model Collapse** ([`public/studio.h:2984`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/public/studio.h#L2984), [`public/studio.cpp:1650`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/public/studio.cpp#L1650)): dropped `SetupBones` from `0.203 → 0.000 ms/f` (`-100%`).
+3. **Zero-Persistence Particle Extinction**: retiring all 136 PCFs dropped `CParticleMSG::UpdateNewEffects` to `0.000 ms/f`.
+4. **Narrow-Frustum Aspect Culling (`-windowed -noborder -w 1 -h 1440` + `fov_desired 20`)**: `ScaleFOVByWidthRatio()` ([`game/client/view.cpp:1000`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/view.cpp#L1000)) collapses horizontal FOV to `0.056°`, cutting `CViewRender::RenderView` from `0.625 → 0.130 ms/f`.
+5. **Thread-Pool Pruning & 7800X3D `prefcore` Affinity**: once bones/particles/models are zeroed, `-threads 1`, `r_threaded_particles 0`, `r_queued_* 0`, `studio_queue_mode 0`, `dxvk.numCompilerThreads=1`, `taskset -c 1,3,5,7`, and `MESA_VK_WSI_PRESENT_MODE=mailbox` hit **`2,198.31 FPS`** (`0.422 ms/f` main thread).

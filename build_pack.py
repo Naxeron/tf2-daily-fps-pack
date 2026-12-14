@@ -1,38 +1,34 @@
 #!/usr/bin/env python3
-"""Standalone pure-Python builder for TF2 Casual Daily-Driver Stack v10 (casual-pre-loader ready).
+"""Standalone pure-Python builder for TF2 Casual Daily-Driver Stack v11 (casual-pre-loader ready).
 
-Zero third-party dependencies (Python 3.11+ stdlib only). Reads directly from the
-installed Valve `tf2_misc_dir.vpk` and `tf2_textures_dir.vpk` (read-only) plus
-optional `tf/custom/technohud/` to build self-contained addon folders and ready-to-import
-`.zip` archives under `dist/`:
+Zero third-party dependencies (Python 3.11+ stdlib only). Every binary patch and ConVar is backed
+by exact 2020 Source Engine (`tf2_src`) citations and isolated `tf2bench` ablations against vanilla
+`mastercomfig 9.100.1 low` (see `OPTIMIZATIONS.md`).
+
+Generates self-contained addon folders and ready-to-import `.zip` archives under `dist/`:
 
   1. tf2fps_01_nohats_ultra               (Addon: 0-BP/0-bbox/__null__/STATIC_PROP/0-fps cosmetics, festivizers, gibs;
-                                           preserves functional gameplay wearables: Booties, Bootlegger, Mantreads,
-                                           Razorback, Danger Shield, Cozy Camper + Scout/Demo shoe-hiding cosmetics)
-  2. tf2fps_02_players_weapons_materials  (Addon: co-packaged 0-IK/flex/proc-bone + STUDIO_SNAP sequence MDLs across
-                                           player, workshop/player/animations, weapon & buildable rigs + locked stock
-                                           head/hat/headphones/dogtags/backpack/grenades bodygroups + stripped VMTs
-                                           preserving spy_invis shimmer + $no_draw full-screen status overlays, legacy
-                                           sprite muzzleflashes, volumetric glare halos, ambient map smoke & BSP
-                                           clutter effects + $forcecheap 1 stock & BSP-packed Water VMTs)
+                                           preserves functional gameplay wearables & Scout/Demo shoe-hiding cosmetics)
+  2. tf2fps_02_players_weapons_materials  (Addon: co-packaged 0-IK/flex/proc-bone + STUDIO_SNAP + dead-bone-trimmed MDLs
+                                           + locked stock head/hat/headphones/dogtags/backpack/grenades bodygroups +
+                                           stripped VMTs keeping spy_invis & Uber InvulnLevel Fresnel flashing +
+                                           $no_draw overlays/glare/smoke/BSP-clutter + $forcecheap 1 stock & BSP water)
   3. tf2fps_03_clean_comp_particles       (Particles: 135 DMX-GC'd PCFs, 0/135 VPK overflows, disguise.pcf untouched;
-                                           zero-smoke explosions, compact translucent Pyro flames & minimal burning-player
-                                           embers so neon heads & airshots stay 100% unobstructed)
+                                           case-insensitive + legacy operator stripping, zero-smoke explosions, compact
+                                           translucent Pyro flames & minimal burning-player embers)
   4. tf2fps_04_flat_world_props           (Addon: CleanTF2+-style Quake-contrast muted flat world & static props,
-                                           uniform matte dark-slate skybox, selective stock+BSP grime overlay removal &
-                                           ALL BSP-packed map/custom-model textures using 136-byte 4x4 DXT1 VTFs +
-                                           stripped flat VMTs across all installed maps; preserves fences/grates/glass/
-                                           foliage/payloads/gameplay overlays)
-  5. !00_tf2fps_lean_technohud            (HUD override for technohud: zero-hitch 1440p CTFTeamStatus geometry fix
-                                           eliminating 1,376-call ApplySchemeSettings / 14ms spikes, zero-refract
-                                           pin_to_sibling Sniper No-Scope overlay keeping HudScopeCharge, stripped
-                                           pulse animations & heavy panels)
-  6. tf2fps_06_quake_brightskins          (Optional Addon: Quake-style High-Contrast Team Neon + Hybrid 80% Self-Illum
-                                           player brightskins across all 9 classes with triangle-exact 2-tone heads, plus
-                                           90%-lit neon Stickybombs, Pipes/Cannonballs & Engineer buildings)
-  7. autoexec_fps_overrides.cfg           (Zero-latency CPU, flashlight-cull & cleanmaxx cvars for overrides/autoexec.cfg)
+                                           matte dark-slate skybox, selective stock+BSP grime removal & BSP-packed
+                                           map/custom-model textures using 136-byte 4x4 DXT1 VTFs + stripped VMTs)
+  5a. !00_tf2fps_stock_hud_fixes          (HUD override for Stock Valve HUD: 1440p CTFTeamStatus 181/4/1 zero-hitch fix
+                                           + zero-refract pin_to_sibling Sniper No-Scope keeping HudScopeCharge)
+  5b. !00_tf2fps_lean_technohud           (HUD override for technohud: 1440p CTFTeamStatus 181/4/1 fix + zero-refract
+                                           Sniper No-Scope + stripped looping animations & 12 heavy/duplicate subpanels)
+  6. tf2fps_06_quake_brightskins          (Optional Addon: Quake High-Contrast Team Neon + Hybrid 80% DXT5 alpha
+                                           self-illum brightskins across all 9 classes w/ triangle-exact 2-tone heads,
+                                           working Uber Fresnel fade-flashing, plus neon Stickies/Pipes/Buildings)
+  7. autoexec_fps_overrides.cfg           (Minimal, zero-config-dump overrides strictly beyond mastercomfig low)
 
-100% Wine-free: 0 QuickPrecache triggers across all 6 packages.
+100% Wine-free: 0 QuickPrecache triggers across all packages.
 Re-run `python3 build_pack.py` after any Valve TF2 update to regenerate fresh packs.
 """
 
@@ -802,15 +798,21 @@ def _make_noop_pcf(doc: PcfDoc, *, persistent_safe: bool) -> PcfDoc:
 
 
 EXPENSIVE_FUNCS = {
-    b"Collision via traces",
-    b"Prevent passing through static part of world",
-    b"Velocity Noise",
-    b"Noise Vector",
-    b"Noise Scalar",
-    b"Position on Model Random",
-    b"Movement Lock to Bone",
-    b"Cull relative to model",
-    b"Color Light from Control Point",
+    b"collision via traces",
+    b"prevent passing through static part of world",
+    b"velocity noise",
+    b"initial velocity noise",            # legacy alias (particles/particles.cpp:74)
+    b"noise vector",
+    b"vector noise",                      # legacy alias (particles/particles.cpp:89)
+    b"noise scalar",
+    b"noise",                             # legacy alias (particles/particles.cpp:75)
+    b"position on model random",
+    b"random position on model",          # legacy alias (particles/particles.cpp:80)
+    b"movement lock to bone",
+    b"lock to bone",                      # legacy alias (particles/particles.cpp:54)
+    b"cull relative to model",
+    b"color light from control point",    # matches stock "Color Light From Control Point" case-insensitively
+    b"controlpoint_light",                # legacy alias (particles/particles.cpp:42)
 }
 
 REFRACT_MATERIAL_SUBSTRINGS = (b"distortion", b"warpring", b"conc_warp", b"refract", b"water_warp")
@@ -1035,7 +1037,7 @@ def _optimize_clean_comp_pcf(
 
         for arr_key in (b"constraints", b"operators", b"initializers"):
             if arr_key in am:
-                kept = [r for r in am[arr_key][2] if op_func_by_idx.get(r) not in EXPENSIVE_FUNCS]
+                kept = [r for r in am[arr_key][2] if op_func_by_idx.get(r, b"").lower() not in EXPENSIVE_FUNCS]
                 if len(kept) != len(am[arr_key][2]):
                     _set_attr(doc, el, arr_key, AT_ELEMENT_ARRAY, kept)
 
@@ -1433,6 +1435,15 @@ STRIP_KEYS_FLAT_WORLD_PROPS = (
 )
 
 
+STRIP_KEYS_PLAYER_INVUN = (
+    "$sheenpassenabled",
+    "$phong", "$phongboost", "$phongexponent", "$phongexponenttexture", "$phongfresnelranges",
+    "$basemapalphaphongmask", "$rimlight", "$rimlightexponent", "$rimlightboost",
+    "$bumpmap", "$envmap", "$envmaptint", "$envmapmask",
+    "$detail", "$detailscale", "$detailblendfactor", "$detailblendmode",
+)
+
+
 def strip_player_body_vmt_keep_spy_invis(text: str) -> str:
     """Strip 5/6 proxies + phong/bump/rimlight/detail on player bodies while preserving spy_invis + $cloakPassEnabled."""
     no_proxies, _ = _strip_proxies_block(text)
@@ -1442,6 +1453,50 @@ def strip_player_body_vmt_keep_spy_invis(text: str) -> str:
         return text
     minimal_proxy = '\n\t"Proxies"\n\t{\n\t\t"spy_invis"\n\t\t{\n\t\t}\n\t}\n'
     return cleaned[:idx] + minimal_proxy + cleaned[idx:]
+
+
+def strip_player_invun_vmt_keep_flash(text: str) -> str:
+    """Strip bumpmap/envmap/phong/rimlight/AnimatedTexture on Uber VMTs while keeping $lightwarptexture
+    (required by vertexlitgeneric_dx9_helper.cpp:670,694 so SELFILLUMFRESNEL actually executes even under
+    mat_bumpmap 0; mat_phong 0!) and the minimal spy_invis + InvulnLevel fade-out flashing proxies."""
+    no_proxies, _ = _strip_proxies_block(text)
+    cleaned, _ = _strip_vmt_keys(no_proxies, STRIP_KEYS_PLAYER_INVUN)
+    idx = cleaned.rfind("}")
+    if idx < 0:
+        return text
+    uber_proxy = (
+        '\n\t"Proxies"\n'
+        '\t{\n'
+        '\t\t"spy_invis"\n'
+        '\t\t{\n'
+        '\t\t}\n'
+        '\t\t"InvulnLevel"\n'
+        '\t\t{\n'
+        '\t\t\t"resultVar" "$invulnlevel"\n'
+        '\t\t}\n'
+        '\t\t"LessOrEqual"\n'
+        '\t\t{\n'
+        '\t\t\t"srcVar1" "$invulnlevel"\n'
+        '\t\t\t"srcVar2" "$half"\n'
+        '\t\t\t"lessEqualVar" "$invulnfmaxfading"\n'
+        '\t\t\t"greaterVar" "$invulnfmaxfull"\n'
+        '\t\t\t"resultVar" "$invulnfmaxoutput"\n'
+        '\t\t}\n'
+        '\t\t"Sine"\n'
+        '\t\t{\n'
+        '\t\t\t"resultVar" "$invulnfmax"\n'
+        '\t\t\t"sineperiod" ".3"\n'
+        '\t\t\t"sinemin" "$invulnfmaxoutput"\n'
+        '\t\t\t"sinemax" "18"\n'
+        '\t\t}\n'
+        '\t\t"Equals"\n'
+        '\t\t{\n'
+        '\t\t\t"srcVar1" "$invulnfmax"\n'
+        '\t\t\t"resultVar" "$selfillumfresnelminmaxexp[1]"\n'
+        '\t\t}\n'
+        '\t}\n'
+    )
+    return cleaned[:idx] + uber_proxy + cleaned[idx:]
 
 
 def _vmt_shader(text: str) -> str:
@@ -1773,7 +1828,8 @@ def build_all(
                     continue
 
             if '"water"' in tl or tl.lstrip().startswith("water"):
-                if "$forcecheap" not in tl:
+                uncommented_w = re.sub(r"//[^\n]*", "", tl)
+                if "$forcecheap" not in uncommented_w:
                     dst = p2 / name
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     dst.write_text(re.sub(r"\{", '{\n\t"$forcecheap" "1"\n', text, count=1), encoding="utf-8")
@@ -1784,7 +1840,10 @@ def build_all(
                 if "proxies" in tl and ("spy_invis" in tl or "invis" in tl):
                     dst = p2 / name
                     dst.parent.mkdir(parents=True, exist_ok=True)
-                    dst.write_text(strip_player_body_vmt_keep_spy_invis(text), encoding="utf-8")
+                    if "invulnlevel" in tl and "$selfillumfresnel" in tl:
+                        dst.write_text(strip_player_invun_vmt_keep_flash(text), encoding="utf-8")
+                    else:
+                        dst.write_text(strip_player_body_vmt_keep_spy_invis(text), encoding="utf-8")
                     p2_vmts += 1
                     p2_player_vmts += 1
                 continue
@@ -1848,7 +1907,8 @@ def build_all(
                                 fallback = "water/tfwater001_dudv" if "dudv" in key_pre.lower() else "water/tfwater001_normal"
                                 return f"{key_pre}{fallback}{q_end}"
                             patched_w = norm_ref_re.sub(_fix_water_ref, patched_w)
-                            if "$forcecheap" not in patched_w.lower():
+                            uncommented_bw = re.sub(r"//[^\n]*", "", patched_w.lower())
+                            if "$forcecheap" not in uncommented_bw:
                                 patched_w = re.sub(r"\{", '{\n\t"$forcecheap" "1"\n', patched_w, count=1)
                             dst = p2 / nl
                             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -2094,9 +2154,9 @@ def build_all(
             p4_grime_overlays += 1
 
         # Pass C: Also flatten ALL opaque BSP world & custom-model VMTs + VTFs packed inside tf/maps/*.bsp LUMP_PAKFILE!
-        # Source adds BSP LUMP_PAKFILE to the TAIL of GAME (basefilesystem.cpp:932), so custom VPK files override
-        # BSP-packed map & custom prop textures cleanly across all modern & community Casual maps (pl_patagonia,
-        # pl_citadel, pl_embargo, koth_suijin, etc. — incl. models/custom/, models/propper/, models/applejack/, etc.).
+        # Source mounts BSP LUMP_PAKFILE at HEAD via AddMapPackFile (basefilesystem.cpp:1208-1237, modelloader.cpp:3587),
+        # so custom VPK materials beat BSP pakfiles when cached into CMaterialSystem::m_MaterialDict on the main menu
+        # before the map mounts (FindMaterialEx returns pExistingMaterial at cmaterialsystem.cpp:2798-2801!).
         # IMPORTANT: We flatten VTFs FIRST and ONLY write a BSP VMT if EVERY $basetexture/$basetexture2 it references
         # exists in written_vtfs or stock tf2_textures_dir.vpk (and has balanced braces) — preventing missing-texture
         # checkerboards during MainMenu VGUI preload before the BSP is mounted!
@@ -2281,7 +2341,73 @@ def build_all(
         )
 
         # -------------------------------------------------------------------
-        # Package 5: !00_tf2fps_lean_technohud (HUD overlay for technohud)
+        # Package 5a: !00_tf2fps_stock_hud_fixes (Generic Stock Valve HUD fixes!)
+        # -------------------------------------------------------------------
+        p5_stock = clean_dir(out_dir / "!00_tf2fps_stock_hud_fixes")
+        (p5_stock / "info.vdf").write_text('"tf2fps_stock_hud_fixes"\n{\n\t"ui_version"\t"3"\n}\n', encoding="utf-8")
+        stock_ts_ok = stock_ns_ok = False
+        if misc.has("resource/ui/hudmatchstatus.res"):
+            hms_raw = misc.read_text("resource/ui/hudmatchstatus.res")
+            hms_fix = re.sub(r'("team[12]_max_expand"\s+)"\d+"', r'\g<1>"181"', hms_raw)
+            if hms_fix != hms_raw:
+                (p5_stock / "resource" / "ui").mkdir(parents=True, exist_ok=True)
+                (p5_stock / "resource" / "ui" / "hudmatchstatus.res").write_text(hms_fix, encoding="utf-8")
+                stock_ts_ok = True
+        if misc.has("scripts/hudlayout.res"):
+            shl_raw = misc.read_text("scripts/hudlayout.res")
+            shl_pat = re.compile(r'([ \t]*HudScope\s*\{)(.*?)(\n[ \t]*\})', re.DOTALL)
+            if shl_pat.search(shl_raw):
+                noscope_anchor = (
+                    "\tNoScopeAnchor\n"
+                    "\t{\n"
+                    '\t\t"ControlName" "EditablePanel"\n'
+                    '\t\t"fieldName"   "NoScopeAnchor"\n'
+                    '\t\t"xpos"        "9999"\n'
+                    '\t\t"ypos"        "9999"\n'
+                    '\t\t"wide"        "1"\n'
+                    '\t\t"tall"        "1"\n'
+                    '\t\t"visible"     "1"\n'
+                    '\t\t"enabled"     "1"\n'
+                    "\t}\n\n"
+                )
+                shl_fix = shl_pat.sub(
+                    lambda m: (
+                        noscope_anchor
+                        + m.group(1)
+                        + m.group(2)
+                        + '\n\t\t"pin_to_sibling" "NoScopeAnchor"'
+                        + '\n\t\t"pin_corner_to_sibling" "PIN_TOPLEFT"'
+                        + '\n\t\t"pin_to_sibling_corner" "PIN_TOPLEFT"'
+                        + m.group(3)
+                    ),
+                    shl_raw,
+                    count=1,
+                )
+                (p5_stock / "scripts").mkdir(parents=True, exist_ok=True)
+                (p5_stock / "scripts" / "hudlayout.res").write_text(shl_fix, encoding="utf-8")
+                stock_ns_ok = True
+        write_mod_json(
+            p5_stock,
+            addon_name="TF2 FPS 05a - Stock Valve HUD 1440p Zero-Hitch TeamStatus + Zero-Refract No-Scope",
+            mod_type="Hud",
+            description=(
+                "Standalone non-destructive VGUI2 override for Stock Valve HUD (works even on sv_pure 2!). "
+                "Changes team1_max_expand & team2_max_expand from 133 -> 181 (keeping stock 6v6_gap=4, 12v12_gap=1) "
+                "to eliminate 1440p CTFTeamStatus::PerformLayout() rounding hitches on 9/10/11/14/15-player teams "
+                "(tf_teamstatus.cpp:435-458, Scheme.cpp:1121-1137), and removes Sniper scope overlay + UpdateRefractTexture() "
+                "via pin_to_sibling (preserving HudScopeCharge)."
+            ),
+            contents=[
+                f"Stock Valve HUD 1440p CTFTeamStatus fix (133 -> 181, patched={stock_ts_ok})",
+                f"Zero-Refract Sniper No-Scope (pin_to_sibling -> off-screen anchor, patched={stock_ns_ok})",
+            ],
+        )
+        print(
+            f"[5a/6 !00_tf2fps_stock_hud_fixes] teamstatus_1440p_fix={stock_ts_ok} + no-scope={stock_ns_ok}"
+        )
+
+        # -------------------------------------------------------------------
+        # Package 5b: !00_tf2fps_lean_technohud (HUD overlay for technohud)
         # -------------------------------------------------------------------
         p5 = clean_dir(out_dir / "!00_tf2fps_lean_technohud")
         (p5 / "info.vdf").write_text('"tf2fps_lean_technohud"\n{\n\t"ui_version"\t"3"\n}\n', encoding="utf-8")
@@ -2498,11 +2624,15 @@ def build_all(
             )
 
         def _quake_uber_vmt(tex_key: str) -> str:
-            """Unmistakable metallic white-tinted UberCharge with pulsing Fresnel rim & fade-out flashing."""
+            """Unmistakable metallic white-tinted UberCharge with working Fresnel rim & fade-out flashing.
+            $lightwarptexture forces bHasDiffuseWarp=true (vertexlitgeneric_dx9_helper.cpp:385,670,694) so
+            SELFILLUMFRESNEL + c11 execute even with mat_bumpmap 0 & mat_phong 0, while line 692/1099 skips
+            sampling/binding the lightwarp texture itself when $selfIllumFresnel is active."""
             return (
                 '"VertexLitGeneric"\n'
                 "{\n"
                 f'\t"$basetexture" "{q_tex_rel}/{tex_key}"\n'
+                f'\t"$lightwarptexture" "{q_tex_rel}/{tex_key}"\n'
                 '\t"$halflambert" "1"\n'
                 '\t"$selfillum" "1"\n'
                 '\t"$selfIllumFresnel" "1"\n'
@@ -2685,141 +2815,89 @@ def build_all(
         )
 
         # -------------------------------------------------------------------
-        # Config snippet: autoexec_fps_overrides.cfg
+        # Config snippet: autoexec_fps_overrides.cfg (Zero-Config-Dump Stack v11!)
         # -------------------------------------------------------------------
         cfg_text = (
-            "// TF2 Casual Daily-Driver Stack v10 low-latency CPU overrides\n"
-            "// Append to: tf/cfg/overrides/autoexec.cfg (runs after mastercomfig & config.cfg)\n"
-            "// Keeps mat_forcehardwaresync 1 (minimum input-to-photon latency)!\n"
+            "// TF2 Casual Daily-Driver Stack v11 — Audited Low-Latency Overrides\n"
+            "// Append to: tf/cfg/overrides/autoexec.cfg (assumes mastercomfig `low` or `destitute` preset!)\n"
+            "// Keeps mat_forcehardwaresync 1 (materialsystem/cmaterialsystem.cpp:3490 — min input-to-photon latency).\n"
+            "//\n"
+            "// ZERO CONFIG-DUMP POLICY: Every line below is a verified delta beyond vanilla mastercomfig 9.100.1 `low`,\n"
+            "// audited against 2020 tf2_src and measured in isolation with tf2bench. All 64 cvars already set identically\n"
+            "// by mastercomfig `low`, plus 4 dead r_flashlight* cvars, 3 inverted cvars, 1 Xbox-360-only cvar, and\n"
+            "// sv_cheats-clamped `r_lod 6` were removed (see OPTIMIZATIONS.md Section 9 & 10).\n"
             "\n"
-            "// --- Lock mastercomfig game_overrides & kill dual-pass water reflections/refractions ---\n"
-            "// Prevents water=ultra / props=ultra in modules.cfg from rendering water maps 2x per frame!\n"
-            "alias detail_props_override detail_props_none\n"
-            "alias cheap_water_override cheap_water_full\n"
-            "r_drawdetailprops 0\n"
-            "cl_detaildist 0\n"
-            "cl_detailfade 0\n"
-            "cl_phys_props_enable 0\n"
-            "r_propsmaxdist 0\n"
-            "lod_TransitionDist -1\n"
-            "r_WaterDrawReflection 0\n"
+            "// --- Verified CPU / Frame-Time Wins Beyond Vanilla mastercomfig `low` ---\n"
+            "// Kills CShadowMgr::RenderShadows (-0.031 ms/f, halving DrawWorld) vs mc low's shadows=low (+18.9 FPS / +3.5% on sbmrk24)\n"
+            "r_shadows 0\n"
+            "\n"
+            "// Restores Valve's 3-way barycentric blending (3 CalcAnimation + 2 BlendBones) over mc low's slower\n"
+            "// 4-way bilinear `anim_3wayblend 0` (public/bone_setup.cpp:2073-2114; +8.9 FPS / +1.6% on sbmrk24;\n"
+            "// FCVAR_REPLICATED on online servers, which already default to 1).\n"
+            "anim_3wayblend 1\n"
+            "\n"
+            "// Disables CPU software occlusion polygon tests (COcclusionSystem::IsOccluded, engine/OcclusionSystem.cpp:2700;\n"
+            "// -0.028 ms/f, +6.8 FPS / +1.2% on sbmrk24).\n"
+            "r_occlusion 0\n"
+            "\n"
+            "// Completes info.m_bCheapWater = true on water maps vs mc low's water=low (game/client/viewrender.cpp:2494,2524;\n"
+            "// +9.4 FPS / +1.8% on koth_suijin; equivalent to setting water=very_low in modules.cfg).\n"
             "r_WaterDrawRefraction 0\n"
-            "r_waterforceexpensive 0\n"
-            "r_waterforcereflectentities 0\n"
             "tf_water_resolution 32\n"
-            "r_cheapwaterstart 0\n"
-            "r_cheapwaterend 0.1\n"
             "\n"
-            "// --- Flat-shading overrides (covers even BSP-packed materials cleanly with zero bump/phong/spec cost) ---\n"
-            "mat_bumpmap 0\n"
-            "mat_specular 0\n"
-            "mat_phong 0\n"
-            "mat_reducefillrate 1\n"
-            "mat_disable_fancy_blending 1\n"
+            "// Genuinely unbounded static-prop LOD (engine/l_studio.cpp:2803,2818; +5.6 FPS / +1.0% on sbmrk24).\n"
+            "r_staticprop_lod 4\n"
             "\n"
-            "// --- Cleanmaxx visual clarity & zero-clutter cvars (all verified non-cheat in tf2_src) ---\n"
-            "// r_renderoverlayfragment 0 skips all info_overlay map grime/decals (+FPS); set 1 to restore cap-zone\n"
-            "// floor lines (Pack 4 still blanks wall stains/dirt/posters selectively!).\n"
-            "r_renderoverlayfragment 0\n"
-            "pyro_vignette 0\n"
-            "pyro_dof 0\n"
-            "mat_colorcorrection 0\n"
-            "mat_motion_blur_enabled 0\n"
-            "r_dynamic 0\n"
-            "muzzleflash_light 0\n"
-            "r_drawflecks 0\n"
-            "cl_ejectbrass 0\n"
-            "cl_show_splashes 0\n"
-            "cl_burninggibs 0\n"
-            "tf_particles_disable_weather 1\n"
+            "// Short-circuits TraceRay & VectorNormalize inside LightIntensityAndDirectionAtPointOld/New BEFORE\n"
+            "// r_worldlights 0 is checked (engine/lightcache.cpp:875,976; also used by mastercomfig destitute).\n"
+            "r_worldlightmin 999999\n"
+            "\n"
+            "// --- Revert Two Inverted Settings in mastercomfig `low` ---\n"
+            "// r_drawbatchdecals 0 falls back to slower unbatched R_DrawDecalsAllImmediate (engine/r_decal.cpp:2862-2883).\n"
+            "// r_flashlightculldepth 0 disables backface culling of projected-texture occluders (engine/shadowmgr.cpp:1715-1732).\n"
+            "r_drawbatchdecals 1\n"
+            "r_flashlightculldepth 1\n"
+            "\n"
+            "// --- Decals Off (Eliminates Per-Shot R_DecalAlloc Clipping & DispInfo_DrawDecals vs mc low's `1`) ---\n"
+            "// Comment out both lines if you want sprays or bullet holes (engine/servermsghandler.cpp:742, disp_interface.cpp:998).\n"
+            "r_decals 0\n"
+            "mp_decals 0\n"
+            "\n"
+            "// --- Optional Competitive HUD-Clutter Toggles (Zero Overhead, Cleaner Screen) ---\n"
+            "// Includes hud_achievement_count_engineer 0 (fixes Engineer bypass at tf_hud_achievement_tracker.cpp:15,65-68).\n"
             "cl_notifications_show_ingame 0\n"
             "tf_contract_progress_show 0\n"
             "tf_contract_competitive_show 0\n"
-            "cl_disablehtmlmotd 1\n"
             "hud_achievement_count 0\n"
+            "hud_achievement_count_engineer 0\n"
             "\n"
-            "// --- Kill O(N^2) eye-lookat loop (c_tf_player.cpp:6626) + unused facial/eye work ---\n"
-            "// NOTE: anim_3wayblend 1 is FASTER than 0 (3-way barycentric vs 4-way bilinear in bone_setup.cpp:2073)!\n"
-            "tf_clientsideeye_lookats 0\n"
-            "r_flex 0\n"
-            "flex_rules 0\n"
-            "flex_smooth 0\n"
-            "r_teeth 0\n"
-            "r_eyes 0\n"
-            "r_eyemove 0\n"
-            "blink_duration 0\n"
-            "phonemesnap 0\n"
-            "anim_3wayblend 1\n"
+            "// --- Model LOD Choice (l_studio.cpp:2308-2353 & 4772-4775) ---\n"
+            "// Default in mastercomfig `low` is `r_rootlod 2; r_lod -1`, which lets ComputeLOD drop distant mercs to LOD 3-6\n"
+            "// (+8.9 FPS higher 0.1% low on Full Stack v11). Note: `r_lod 6` is clamped back to `2` on sv_cheats 0!\n"
+            "// Uncomment `r_lod 2` only if you prefer +2.5 FPS avg over higher 0.1% lows (skips ComputePixelWidthOfSphere).\n"
+            "// r_lod 2\n"
             "\n"
-            "// --- Zero-downside CPU culling, lightcache, rope & render wins ---\n"
-            "r_occlusion 0\n"
-            "r_fastzreject 0\n"
-            "r_fastzrejectdisp 0\n"
-            "r_rootlod 2\n"
-            "r_staticprop_lod 4\n"
-            "r_worldlights 0\n"
-            "r_worldlightmin 999999\n"
-            "r_ambientboost 0\n"
-            "r_lightaverage 0\n"
-            "r_maxdlights 0\n"
-            "rope_rendersolid 0\n"
-            "r_ropetranslucent 0\n"
-            "rope_collide 0\n"
-            "rope_smooth 0\n"
-            "rope_subdiv 0\n"
-            "rope_wind_dist 0\n"
-            "rope_averagelight 0\n"
-            "tracer_extra 0\n"
-            "cl_hud_playerclass_use_playermodel 0\n"
-            "cl_jiggle_bone_framerate_cutoff 0\n"
-            "\n"
-            "// --- Shadow & flashlight culling trim (all verified non-cheat in engine/shadowmgr.cpp) ---\n"
-            "r_shadows 0\n"
-            "r_shadowrendertotexture 0\n"
-            "r_shadowmaxrendered 0\n"
-            "cl_blobbyshadows 1\n"
-            "r_flashlightdepthtexture 0\n"
-            "r_flashlightmodels 0\n"
-            "r_flashlightnodraw 1\n"
-            "r_flashlightupdatedepth 0\n"
-            "r_flashlightrenderworld 0\n"
-            "r_flashlightrendermodels 0\n"
-            "r_flashlightrender 0\n"
-            "r_flashlightculldepth 0\n"
-            "\n"
-            "// --- Kills ~183,000 per-demo DAS_CheckNewRoomDSP BoxTrace calls (zero audio latency penalty) ---\n"
-            "dsp_room 0\n"
-            "dsp_automatic 0\n"
-            "dsp_water 0\n"
-            "dsp_slow_cpu 1\n"
-            "dsp_enhance_stereo 0\n"
-            "\n"
-            "// --- Player LOD (r_lod 6 = lowest bone count: +10.5 FPS avg & +20 0.1% low over r_lod 2) ---\n"
-            "// Set to 2 or 3 if you prefer higher-poly merc silhouettes.\n"
-            "r_lod 6\n"
-            "\n"
-            "// --- Decals off (kills DispInfo_DrawDecals; comment out if you want bullet holes/scorch marks) ---\n"
-            "r_decals 0\n"
-            "mp_decals 0\n"
-            "r_drawmodeldecals 0\n"
-            "r_drawbatchdecals 0\n"
-            "r_decalstaticprops 0\n"
+            "// --- ONLY Needed If Your modules.cfg Overrides water > very_low or props > low ---\n"
+            "// Uncomment these two lines if you use higher mastercomfig presets/modules to stop run_game_overrides from\n"
+            "// re-enabling dual-pass water (CAboveWaterView) or 181M grass EnumerateLeaf calls (detailobjectsystem.cpp:2710).\n"
+            "// alias detail_props_override detail_props_none\n"
+            "// alias cheap_water_override cheap_water_full\n"
         )
         (out_dir / "autoexec_fps_overrides.cfg").write_text(cfg_text, encoding="utf-8")
 
         if make_zips:
             zdir = clean_dir(out_dir / "zips")
-            for folder in (p1, p2, p3, p4, p5, p6):
+            for folder in (p1, p2, p3, p4, p5_stock, p5, p6):
                 zpath = zdir / f"{folder.name}.zip"
                 zip_folder(folder, zpath)
-            print(f"[zips] wrote 6 ready-to-import archives to {zdir}")
+            print(f"[zips] wrote 7 ready-to-import archives to {zdir}")
     finally:
         misc.close()
         tex.close()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build TF2 Casual Daily-Driver Stack v10 packages for casual-pre-loader.")
+    parser = argparse.ArgumentParser(description="Build TF2 Casual Daily-Driver Stack v11 packages for casual-pre-loader.")
     parser.add_argument("--tf-dir", type=Path, default=None, help="Path to TF2 tf/ directory (auto-detected if omitted)")
     parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "dist", help="Output directory")
     parser.add_argument(
