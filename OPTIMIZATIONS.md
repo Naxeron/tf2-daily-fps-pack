@@ -305,9 +305,9 @@ This 52-ray bug is triggered unconditionally by `"Prevent passing through static
 
 ## 7. Package 5a & 5b: VGUI2 Fixes — The 1440p/1080p `CTFTeamStatus` Hitch & Zero-Refract Sniper No-Scope
 
-Stack v11 ships **two** non-destructive HUD overlays (both pure VGUI2 `.res`, working even on **`sv_pure 2`**):
-- **`!00_tf2fps_stock_hud_fixes`** (Package 5a): for **Stock Valve HUD** users (1440p `CTFTeamStatus` `181/4/1` fix + Zero-Refract Sniper No-Scope).
-- **`!00_tf2fps_lean_technohud`** (Package 5b): for **`technohud`** users (adds stripped looping HUD animations + 12 hidden/decorative subpanels disabled).
+Stack v12 ships **two** non-destructive HUD overlays (both pure VGUI2 `.res`, working even on **`sv_pure 2`**):
+- **`!00_tf2fps_stock_hud_fixes`** (Package 5a): for **Stock Valve HUD** users (1440p constant-width `CTFTeamStatus` `169/10/1` fix + Zero-Refract Sniper No-Scope + off-screen `HudWeaponSelection` + `0×0` FreezePanel `itempanel` + disabled `RankUp*`).
+- **`!00_tf2fps_lean_technohud`** (Package 5b): for **`technohud`** users (all Stock HUD fixes + stripped looping HUD animations + `26` heavy/invisible/duplicate subpanels disabled).
 
 ### 7.1 The 1440p (and 1080p!) `CTFTeamStatus::PerformLayout()` Proportional-Rounding Hitch
 
@@ -351,18 +351,18 @@ Whenever `int(int(nNewWide / scale) * scale) != nNewWide` (at 1440p: whenever **
 3. `ApplySettings()` scales `"wide" "11"` back to `11 * 3 = 33 px`.
 4. `m_PlayerPanels[i]->GetWide()` becomes `33 != 34`! Every subsequent `PerformLayout()` pass sees `34 != 33` and re-runs `ApplySettings()` + `InvalidateLayout(false, true)` across every player panel and all their children—triggering a **`~1,376`-call `ApplySchemeSettings` cascade** (`5 ms` self, `7 ms` `InternalThinkTraverse`, **`14–15.7 ms` frametime hitches!**).
 
-| Team Size `N` | Stock Valve HUD (`133 / 4 / 1`) `nNewWide` (`% 3`) | Stock `technohud` (`150 / 1 / 1`) `nNewWide` (`% 3`) | **Fix (`181 / 4 / 1`) `nNewWide` (`% 3`)** |
-|---:|---|---|---|
-| `1..6` (`max_size 19`) | `57 px` (`0` OK) | `57 px` (`0` OK) | **`57 px` (`0` OK)** |
-| `7` | `48 px` (`0` OK) | `61 px` (**`1` HITCH**) | **`69 px` (`0` OK)** |
-| `8` | `42 px` (`0` OK) | `53 px` (**`2` HITCH**) | **`60 px` (`0` OK)** |
-| `9` | `38 px` (**`2` HITCH**) | `47 px` (**`2` HITCH**) | **`54 px` (`0` OK)** |
-| `10` | `34 px` (**`1` HITCH**) | `42 px` (`0` OK) | **`48 px` (`0` OK)** |
-| `11` | `32 px` (**`2` HITCH**) | `38 px` (**`2` HITCH**) | **`45 px` (`0` OK)** |
-| `12` | `30 px` (`0` OK) | `34 px` (**`1` HITCH**) | **`42 px` (`0` OK)** |
-| `13` | `27 px` (`0` OK) | `31 px` (**`1` HITCH**) | **`39 px` (`0` OK)** |
-| `14` | `25 px` (**`1` HITCH**) | `29 px` (**`2` HITCH**) | **`36 px` (`0` OK)** |
-| `15` | `23 px` (**`2` HITCH**) | `27 px` (`0` OK) | **`33 px` (`0` OK)** |
+| Team Size `N` | Stock Valve HUD (`133 / 4 / 1`) `nNewWide` (`% 3`) | Stock `technohud` (`150 / 1 / 1`) `nNewWide` (`% 3`) | v11 Fix (`181 / 4 / 1`) `nNewWide` (`% 3`) | **v12 Constant-Width (`169 / 10 / 1`) `nNewWide` (`% 3`)** |
+|---:|---|---|---|---|
+| `1..6` (`max_size 19`) | `57 px` (`0` OK) | `57 px` (`0` OK) | `57 px` (`0` OK) | **`57 px` (`0` OK)** |
+| `7` | `48 px` (`0` OK) | `61 px` (**`1` HITCH**) | `69 px` (`0` OK) | **`51 px` (`0` OK)** |
+| `8` | `42 px` (`0` OK) | `53 px` (**`2` HITCH**) | `60 px` (`0` OK) | **`45 px` (`0` OK)** |
+| `9` | `38 px` (**`2` HITCH**) | `47 px` (**`2` HITCH**) | `54 px` (`0` OK) | **`42 px` (`0` OK)** |
+| `10` | `34 px` (**`1` HITCH**) | `42 px` (`0` OK) | `48 px` (`0` OK) | **`39 px` (`0` OK — CONSTANT)** |
+| `11` | `32 px` (**`2` HITCH**) | `38 px` (**`2` HITCH**) | `45 px` (`0` OK) | **`39 px` (`0` OK — CONSTANT)** |
+| `12` | `30 px` (`0` OK) | `34 px` (**`1` HITCH**) | `42 px` (`0` OK) | **`39 px` (`0` OK — CONSTANT)** |
+| `13` | `27 px` (`0` OK) | `31 px` (**`1` HITCH**) | `39 px` (`0` OK) | **`36 px` (`0` OK)** |
+| `14` | `25 px` (**`1` HITCH**) | `29 px` (**`2` HITCH**) | `36 px` (`0` OK) | **`33 px` (`0` OK)** |
+| `15` | `23 px` (**`2` HITCH**) | `27 px` (`0` OK) | `33 px` (`0` OK) | `31 px` (`1`, >28p servers only) |
 
 #### Isolated `--vprof` Proof on BOTH Stock Valve HUD and `technohud` (2560×1440)
 
@@ -378,7 +378,7 @@ Whenever `int(int(nNewWide / scale) * scale) != nNewWide` (at 1440p: whenever **
 *(Even the control case confirms the modular math: on `pl_patagonia`, teams stayed at 12v12 where Valve's stock `133/4/1` lands on `30 px` [`30 % 3 == 0`], so stock HUD `133` vs `181` were flat `6.55 vs 6.40 ms`—whereas `pl_citadel` hit 10–11p where Valve's stock `133` mismatches `34%3=1 / 32%3=2`, giving Valve's own stock HUD a **`+13.1 FPS` 0.1% low** and **`-16.2%` max frametime** win!)*
 
 > **Note for `1920×1080` players (`scale = 1080 / 480 = 2.25 = 9/4`)**:
-> At 1080p, `int(int(x / 2.25f) * 2.25) == x` holds **if and only if `x % 9 == 0`**! That means even Valve's default `max_size "19"` (`int(19 * 2.25) = 42` → `int(42 / 2.25) = 18` → `int(18 * 2.25) = 40 != 42`) hitches on 1v1–6v6 at 1080p (`max_size` needs to be a multiple of `4`, e.g., `16` or `20`), and `181/4/1` is specifically tuned for **1440p** (it mismatches 8 of 10 sizes at 1080p). At 1080p, test `(max_size, max_expand, 6v6_gap, 12v12_gap)` triples against `int(int(x / 2.25) * 2.25) == x`, or set `tf_use_match_hud 0` (`match_hud=off`).
+> At 1080p, `int(int(x / 2.25f) * 2.25) == x` holds **if and only if `x % 9 == 0`**! That means even Valve's default `max_size "19"` (`int(19 * 2.25) = 42` → `int(42 / 2.25) = 18` → `int(18 * 2.25) = 40 != 42`) hitches on 1v1–6v6 at 1080p (`max_size` needs to be a multiple of `4`, e.g., `16` or `20`), and both `181/4/1` and `169/10/1` are specifically tuned for **1440p**. At 1080p, test `(max_size, max_expand, 6v6_gap, 12v12_gap)` triples against `int(int(x / 2.25) * 2.25) == x`, or set `tf_use_match_hud 0` directly in `autoexec.cfg`.
 
 ### 7.2 Zero-Refract `pin_to_sibling` Sniper No-Scope & Looping HUD Animations
 
@@ -613,9 +613,12 @@ Per-panel self-paint tracing revealed that on `swift.dem`, only `~15%` of `VGui_
 1. **`HudWeaponSelection` (`~11 us/f` on `swift`, `176 us` peak)**: Even with `hud_fastswitch 1`, `CHudWeaponSelection::ShouldDrawInternal()` (`tf_hud_weaponselection.cpp:345`) draws `modelpanel0..2`, `namelabel`, `itemmodelpanel`, and `LoadingSpinner` on ~51% of all frames, and `ApplySchemeSettings()` (`line 902`) hardcodes `SetBounds(0, 0, screenWide, screenTall)`. Pinning `HudWeaponSelection` to `NoScopeAnchor` (identical to `HudScope`) clips out every child panel (`0.00 us/f`) while `FastWeaponSwitch()`/`SelectSlot()` and the independent Engineer PDA / Spy Disguise menus keep working identically.
 2. **FreezePanel & Spectator `itempanel` (`4.5–5.5 us/f` + `303–388 us` spikes)**: Both `CTFFreezePanel` (`tf_hud_freezepanel.cpp:489`) and `CTFSpectatorGUI` (`tf_spectatorgui.cpp:1011`) show a `CItemModelPanel` with `resize_to_text 1`. Clamping `"itempanel"` in `freezepanel_basic.res`, `spectator.res`, and `spectatortournament.res` to `wide 0`, `tall 0`, `resize_to_text 0`, `name_only 1`, `xpos 9999` drops `attriblabel`, `namelabel`, `ItemModelPanel`, and `ItemLabel` to **`0.00 us/f`** (and eliminates the `303–388 us` spikes) while leaving `F`-key `hudinspectpanel.res` untouched.
 3. **Invisible `alpha 0` Panels & Depth-Independent Shadow Disabling**: PC `Panel::PaintTraverse` does not early-out on `alpha == 0` (`Panel.cpp:1152` is `#ifdef IsXbox()`), so `RankUpLabel`/`RankUpShadowLabel` (`0.54–0.73 us/f` on Stock & `technohud`) and full-screen `HitMarker` (`0.40–0.59 us/f` on `technohud`) painted every frame invisibly. Upgrading `_disable_vdf_blocks()` to a brace-balanced depth-independent parser disables all of them plus all missed drop-shadows (`26` subpanels in `technohud`), cutting `VGui_DrawHud` by **`-21.4 us/f` (`-40.1 us` p99)** on `swift.dem` and **`-11.8 us/f` (`-21.9 us` p99)** on `sbmrk24.dem`.
-4. **Remaining Tail Spike & Optional Trade-Offs Documented**:
-   - The `8.3–8.5 ms` max spike at tick `1619` on `swift.dem` was isolated to `C_TFPlayer::OnDataChanged` (`4.37 ms`) → `OnPlayerClassChange()` (`c_tf_player.cpp:5257`) reloading class HUD meter `.res` files when switching Scout → Demoman.
-   - `HudChat/HudChatHistory` (`9.0–10.2 us/f`, #1 remaining panel) and `HudSpectatorExtras` (`2.2–3.0 us/f`) carry social/gameplay trade-offs and are included as commented optional toggles in `autoexec_fps_overrides.cfg`.
+4. **Non-`client.so` Tail-Spike Hunt (`vprof_dump_spikes` + `DXVK_LOG_LEVEL`), Constant-Width `169/10/1` Fix & `tf_use_match_hud 0`**:
+   - Correlating `client.so` frame timestamps (`t_start_ns`/`t_end_ns`) with Source's `vprof_dump_spikes` and `DXVK_LOG_LEVEL=info` proved that DXVK v2.3 + RADV 26.2.7 had **zero** `5–6 ms` GPU/pipeline stalls on `swift.dem`. Instead, every single `5.6–6.0 ms` mid-fight spike (`ticks 5832, 6394, 7182`) was **`CEngineVGui::Simulate → SolveTraverse → InternalThinkTraverse → ApplySchemeSettings` firing `623`, `647`, and `753` times in one frame (`3.5–4.1 ms` self)** whenever a player joined or left a Casual team (`10 ↔ 11 ↔ 12`). Even with exact-multiple-of-3 `181/4/1` geometry, `nNewWide` still changed (`48 ↔ 45 ↔ 42 px`), tripping `nNewWide != GetWide()` (`tf_teamstatus.cpp:461-483`) across all 12 player panels at once!
+   - **Upgrading `181/4/1` → `169/10/1` (`team*_max_expand=169, 6v6_gap=10, 12v12_gap=1`)** keeps `0` rounding mismatches across `N=1..14` AND locks `N=10, 11, 12` to the **exact same `39 px` (`norm 13`) width**. Verified on full 108 s `swift.dem` with **`tf_use_match_hud 1`**: **all three `5.6–6.0 ms` join/leave spikes vanish** (every combat frame `≤ 3.33 ms`), `VGui_DrawHud` drops `78.1 → 70.4 us/f` (p99 `93.8 → 82.4`), and **0.1% low jumps `+19.2 FPS` (`372.2 → 391.4`)**.
+   - **Optional `tf_use_match_hud 0`** (added as a commented toggle in `autoexec_fps_overrides.cfg`): disables the top Casual portrait bar completely, cutting `VGui_DrawHud` `78.1 → 42.5 us/f` (`-35.6 us/f`), lifting `swift.dem` **`765.87 → 791.11 FPS` (`+25.24 FPS`)**, 1% low `482.2 → 496.3`, and **0.1% low `372.2 → 405.4` (`+33.2 FPS`)** with zero `>3.33 ms` combat frames. Note: `mastercomfig`'s `match_hud=off` (`comfig.cfg:508-511`) initially sets `tf_use_match_hud 1` and defers `tf_use_match_hud 0` until `game_overrides_once` (first class spawn), leaving Match HUD active during demos and pre-spawn; putting `tf_use_match_hud 0` directly in `autoexec.cfg` applies it immediately at startup.
+   - **Remaining Spawn-Only Spike (`tick 1619`, `8.1–8.4 ms`)**: `vprof_dump_spikes` isolated the engine half alongside `C_TFPlayer::OnDataChanged` (`4.37 ms`, `OnPlayerClassChange()` reloading class HUD `.res` files at `c_tf_player.cpp:5257`) to **`Cbuf_Execute` (`2.89 ms`, `28` calls) + `110` `FindFile` / `20` `OpenForRead` (`0.43 ms`)** from `demoman.cfg → comfig/game_overrides.cfg` when switching Scout → Demoman inside spawn.
+   - `HudChat/HudChatHistory` (`9.0–10.2 us/f`, #1 remaining panel) and `HudSpectatorExtras` (`2.2–3.0 us/f`) carry social/gameplay trade-offs and remain commented optional toggles in `autoexec_fps_overrides.cfg`.
 
 ### 13.4 Verified Stack v11 → Stack v12 Benchmarks (`2560×1440`, `mat_forcehardwaresync 1`)
 

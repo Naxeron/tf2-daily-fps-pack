@@ -23,9 +23,10 @@ Generates self-contained addon folders and ready-to-import `.zip` archives under
   4. tf2fps_04_flat_world_props           (Addon: CleanTF2+-style Quake-contrast muted flat world & static props,
                                            matte dark-slate skybox, selective stock+BSP grime removal & BSP-packed
                                            map/custom-model textures using 136-byte 4x4 DXT1 VTFs + stripped VMTs)
-  5a. !00_tf2fps_stock_hud_fixes          (HUD override for Stock Valve HUD: 1440p CTFTeamStatus 181/4/1 zero-hitch fix
-                                           + zero-refract No-Scope & off-screen HudWeaponSelection [hud_fastswitch 1] +
-                                           0x0 FreezePanel itempanel [kills 300-400us spikes] + hidden RankUp* labels)
+  5a. !00_tf2fps_stock_hud_fixes          (HUD override for Stock Valve HUD: 1440p CTFTeamStatus 169/10/1 zero-hitch
+                                           + constant-width 10/11/12p Casual fix + zero-refract No-Scope & off-screen
+                                           HudWeaponSelection [hud_fastswitch 1] + 0x0 FreezePanel itempanel [kills
+                                           300-400us spikes] + hidden RankUp* labels)
   5b. !00_tf2fps_lean_technohud           (HUD override for technohud: all Stock HUD fixes + stripped looping animations,
                                            invisible alpha=0 HitMarker disabled, and all heavy/duplicate shadow panels)
   6. tf2fps_06_quake_brightskins          (Optional Addon: Quake High-Contrast Team Neon + Hybrid 80% DXT5 alpha
@@ -2605,7 +2606,9 @@ def build_all(
         stock_fp_cnt = stock_pins = stock_hits = 0
         if misc.has("resource/ui/hudmatchstatus.res"):
             hms_raw = misc.read_text("resource/ui/hudmatchstatus.res")
-            hms_fix = re.sub(r'("team[12]_max_expand"\s+)"\d+"', r'\g<1>"181"', hms_raw)
+            hms_fix = re.sub(r'("6v6_gap"\s+)"\d+"', r'\g<1>"10"', hms_raw)
+            hms_fix = re.sub(r'("12v12_gap"\s+)"\d+"', r'\g<1>"1"', hms_fix)
+            hms_fix = re.sub(r'("team[12]_max_expand"\s+)"\d+"', r'\g<1>"169"', hms_fix)
             hms_fix, sh = _disable_vdf_blocks(hms_fix, ("RankUpLabel", "RankUpShadowLabel"))
             stock_hits += sh
             if hms_fix != hms_raw:
@@ -2633,14 +2636,16 @@ def build_all(
             mod_type="Hud",
             description=(
                 "Standalone non-destructive VGUI2 override for Stock Valve HUD (works even on sv_pure 2!). "
-                "Changes team1_max_expand & team2_max_expand from 133 -> 181 to eliminate 1440p CTFTeamStatus hitches, "
-                "pins HudScope (zero-refract Sniper No-Scope keeping HudScopeCharge) & HudWeaponSelection (assumes "
-                "hud_fastswitch 1; Engy PDA & Spy Disguise menus unaffected) off-screen, clamps FreezePanel & Spectator "
-                "itempanel cards to 0x0 (eliminating 300-400us VGUI spikes while preserving F-key inspect), and "
-                "disables invisible alpha=0 RankUp* labels painted every frame."
+                "Upgrades CTFTeamStatus geometry from 133/4/1 -> 169/10/1 (0 proportional-rounding mismatches for "
+                "N=1..14 at 1440p AND constant 39px player-panel width across N=10/11/12, eliminating 5.6-6.0ms "
+                "Casual join/leave ApplySchemeSettings spikes), pins HudScope (zero-refract Sniper No-Scope keeping "
+                "HudScopeCharge) & HudWeaponSelection (assumes hud_fastswitch 1; Engy PDA & Spy Disguise menus "
+                "unaffected) off-screen, clamps FreezePanel & Spectator itempanel cards to 0x0 (eliminating "
+                "300-400us VGUI spikes while preserving F-key inspect), and disables invisible alpha=0 RankUp* "
+                "labels painted every frame."
             ),
             contents=[
-                f"Stock Valve HUD 1440p CTFTeamStatus fix (133 -> 181, patched={stock_ts_ok})",
+                f"Stock Valve HUD 1440p constant-width CTFTeamStatus fix (133/4/1 -> 169/10/1, patched={stock_ts_ok})",
                 f"Off-screen pin_to_sibling (HudScope + HudWeaponSelection, pinned={stock_pins})",
                 f"0x0 FreezePanel/Spectator itempanel fix ({stock_fp_cnt} files) + {stock_hits} invisible RankUp* labels disabled",
             ],
@@ -2713,17 +2718,22 @@ def build_all(
                 src = technohud / "resource" / "ui" / fname
                 if src.is_file():
                     patched, n = _disable_vdf_blocks(src.read_text(encoding="utf-8", errors="replace"), blocks)
-                    # Fix 1440p CTFTeamStatus::PerformLayout() proportional-rounding mismatch (tf_teamstatus.cpp:435-458):
-                    # technohud's team*_max_expand=150 & 6v6_gap=1 makes nNewWide not divisible by 3 (1440/480)
-                    # for 7,8,9,11,12-player teams, causing GetProportionalNormalizedValueEx() truncation to fail
-                    # `nNewWide != GetWide()` and cascade ~1,376 ApplySchemeSettings calls (5.1-5.3ms / 14ms spikes!)
-                    # every time TeamStatus lays out. Geometry (max_expand=181, 6v6_gap=4, 12v12_gap=1) makes
-                    # nNewWide an exact multiple of 3 for EVERY team size 1..15 at 2560x1440!
+                    # Fix 1440p CTFTeamStatus::PerformLayout() proportional-rounding & join/leave spikes
+                    # (tf_teamstatus.cpp:452-483):
+                    # 1) technohud's team*_max_expand=150 & 6v6_gap=1 makes nNewWide not divisible by 3 (1440/480)
+                    #    for 7,8,9,11,12-player teams, causing GetProportionalNormalizedValueEx() truncation to fail
+                    #    `nNewWide != GetWide()` and cascade ~1,376 ApplySchemeSettings calls (5.1-5.3ms / 14ms spikes!)
+                    #    on every layout pass.
+                    # 2) Even with exact multiples of 3 (like 181/4/1: 48/45/42px for N=10/11/12), players joining or
+                    #    leaving a Casual team still change nNewWide -> 623-753 ApplySchemeSettings calls (5.6-6.0ms).
+                    # Geometry (max_expand=169, 6v6_gap=10, 12v12_gap=1) makes nNewWide an exact multiple of 3 for
+                    # EVERY team size 1..14 at 2560x1440 AND keeps nNewWide IDENTICAL (39px / norm 13) across
+                    # N=10, 11, and 12 — eliminating Casual join/leave resize spikes completely!
                     if fname == "hudmatchstatus_base.res":
-                        patched2 = re.sub(r'("6v6_gap"\s+)"\d+"', r'\g<1>"4"', patched)
+                        patched2 = re.sub(r'("6v6_gap"\s+)"\d+"', r'\g<1>"10"', patched)
                         patched2 = re.sub(r'("12v12_gap"\s+)"\d+"', r'\g<1>"1"', patched2)
-                        patched2 = re.sub(r'("team1_max_expand"\s+)"\d+"', r'\g<1>"181"', patched2)
-                        patched2 = re.sub(r'("team2_max_expand"\s+)"\d+"', r'\g<1>"181"', patched2)
+                        patched2 = re.sub(r'("team1_max_expand"\s+)"\d+"', r'\g<1>"169"', patched2)
+                        patched2 = re.sub(r'("team2_max_expand"\s+)"\d+"', r'\g<1>"169"', patched2)
                         if patched2 != patched:
                             patched = patched2
                             teamstatus_fixed = True
@@ -2779,15 +2789,16 @@ def build_all(
             mod_type="Hud",
             description=(
                 "Non-destructive overlay for technohud (loads ahead of technohud via `!00_` prefix). "
-                "Fixes the 1440p CTFTeamStatus::PerformLayout() proportional-rounding hitch (181/4/1 geometry -> 0 "
-                "mismatches for 1v1..15v15), pins HudScope (zero-refract Sniper No-Scope keeping HudScopeCharge) and "
-                "HudWeaponSelection (assumes hud_fastswitch 1; Engy PDA & Spy Disguise menus untouched) off-screen, "
-                "clamps FreezePanel's killer itempanel to 0x0 (eliminating 300-400us death-cam VGUI spikes while "
-                "preserving F-key inspect), disables invisible alpha=0 HitMarker & RankUp* labels, and strips looping "
-                "pulse animations plus all heavy/duplicate text drop-shadows."
+                "Fixes BOTH the 1440p CTFTeamStatus::PerformLayout() proportional-rounding hitch AND Casual "
+                "join/leave resize spikes via 169/10/1 geometry (0 rounding mismatches for N=1..14 + constant 39px "
+                "width across N=10/11/12, killing 5.6-6.0ms ApplySchemeSettings spikes), pins HudScope (zero-refract "
+                "Sniper No-Scope keeping HudScopeCharge) and HudWeaponSelection (assumes hud_fastswitch 1; Engy PDA & "
+                "Spy Disguise menus untouched) off-screen, clamps FreezePanel's killer itempanel to 0x0 (eliminating "
+                "300-400us death-cam VGUI spikes while preserving F-key inspect), disables invisible alpha=0 HitMarker "
+                "& RankUp* labels, and strips looping pulse animations plus all heavy/duplicate text drop-shadows."
             ),
             contents=[
-                f"Zero-Hitch 1440p CTFTeamStatus geometry fix (patched={teamstatus_fixed}, max_expand=181, gaps=4/1)",
+                f"Zero-Hitch constant-width 1440p CTFTeamStatus fix (patched={teamstatus_fixed}, max_expand=169, gaps=10/1)",
                 f"Off-screen pin_to_sibling (HudScope + HudWeaponSelection, pinned={th_pins})",
                 f"0x0 FreezePanel/Spectator itempanel fix ({th_fp_cnt} files) + stripped HUD animations",
                 f"{hud_hits} heavy/invisible/duplicate technohud subpanels disabled",
@@ -3141,6 +3152,10 @@ def build_all(
             "// HudSpectatorExtras paints every frame even while alive (2.2-3.0 us/f). Uncomment if you don't need\n"
             "// respawn/spectator teammate X-ray nameplates (tf_hud_spectator_extras.cpp):\n"
             "// tf_spec_xray_disable 1\n"
+            "// Disables the top Casual TeamStatus portrait bar entirely (-35.6 us/f HUD CPU, +25.2 FPS avg /\n"
+            "// +33.2 FPS 0.1% low on swift.dem; takes effect immediately at startup & in demos, unlike\n"
+            "// mastercomfig's `match_hud=off` which defers `tf_use_match_hud 0` until first class spawn):\n"
+            "// tf_use_match_hud 0\n"
             "\n"
             "// --- Model LOD Choice (l_studio.cpp:2308-2353 & 4772-4775) ---\n"
             "// Default in mastercomfig `low` is `r_rootlod 2; r_lod -1`, which lets ComputeLOD drop distant mercs to LOD 3-6\n"
