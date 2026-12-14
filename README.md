@@ -1,10 +1,10 @@
-# TF2 Casual Daily-Driver FPS Pack (Stack v11)
+# TF2 Casual Daily-Driver FPS Pack (Stack v12)
 
-Pure-Python (stdlib-only) generator and pre-built **Casual Daily-Driver Stack v11** packages designed for **Valve Casual (`sv_pure 1`) via [`casual-pre-loader` (fork)](https://github.com/Naxeron/casual-pre-loader)** (100% Wine-free, `0` QuickPrecache triggers) — **not a config dump**.
+Pure-Python (stdlib-only) generator and pre-built **Casual Daily-Driver Stack v12** packages designed for **Valve Casual (`sv_pure 1`) via [`casual-pre-loader` (fork)](https://github.com/Naxeron/casual-pre-loader)** (100% Wine-free, `0` QuickPrecache triggers) — **not a config dump**.
 
 Every single optimization in this pack has been:
-- **Verified against Valve's 2020 Source Engine C++ source** ([`OthmanAba/TeamFortress2`](https://github.com/OthmanAba/TeamFortress2/tree/master/tf2_src)), with exact file/line citations and shader/VGUI2/MDL/PCF mechanics.
-- **Measured in isolation against pure vanilla `mastercomfig 9.100.1 low`** (zero custom `modules.cfg`, zero addons, stock Valve HUD, stock TF2 assets, `fpscap=unlimited`, `mat_forcehardwaresync 1`, real audio `snd_mixahead 0.025`, native `2560×1440`) using [`tf2bench`](https://github.com/Naxeron/tf2bench) + `--vprof`.
+- **Verified against Valve's Source Engine C++ source** ([`OthmanAba/TeamFortress2`](https://github.com/OthmanAba/TeamFortress2/tree/master/tf2_src) & [`ValveSoftware/source-sdk-2013`](https://github.com/ValveSoftware/source-sdk-2013)), with exact file/line citations and shader/VGUI2/MDL/PCF mechanics.
+- **X-rayed with an instrumented custom `client.so`** via [`tf2bench`](https://github.com/Naxeron/tf2bench) `--client-trace` (per-stage, per-HUD-panel, per-particle, per-model `SetupBones`/`DrawModel` + live `boneMask`, and per-entity-class `ClientThink`/`Simulate`/`OnDataChanged` attribution) and validated with **un-instrumented real-time MangoHud paired A/B captures** (`fpscap=unlimited`, `mat_forcehardwaresync 1`, real audio `snd_mixahead 0.025`, native `2560×1440`).
 - **Audited to remove dead, inverted, clamped, and redundant tweaks** (cutting `autoexec_fps_overrides.cfg` from 88 lines down to only the verified deltas beyond `mastercomfig low`).
 
 > **Want the full Source Engine deep dive, C++ citations, VPROF breakdown & list of ConVars we audited and cut?**
@@ -14,7 +14,16 @@ Every single optimization in this pack has been:
 
 ## Isolated Impact vs. Pure Vanilla `mastercomfig 9.100.1 low` (`2560×1440`, `mat_forcehardwaresync 1`)
 
-### Headline Full-Stack Gains Across Benchmarks (Un-instrumented Real-Time Captures)
+### Stack v11 → **Stack v12** Real-Time Paired A/B Gains (Un-instrumented Stock `client.so`, 2 Randomized Pairs)
+
+| Benchmark | Stack v11 *(paired base)* | **Stack v12** *(paired cand)* | Avg Gain | 1% Low | 0.1% Low | p99 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| **`sbmrk24.dem`** (`pl_barnblitz`, 24p) | `874.02 FPS` | **`891.99 FPS`** | **`+17.97 (+2.06% ± 0.17%)`** | `495.95 →` **`500.84`** (`+0.99%`) | `405.61 →` **`411.58`** (`+1.47%`) | `1.84 →` **`1.82 ms`** (`-0.92%`) |
+| **`swift.dem`** (`pl_swiftwater_final1`, live 2026 Casual) | `859.33 FPS` | **`872.77 FPS`** | **`+13.44 (+1.57% ± 0.31%)`** | `535.94 →` **`540.61`** (`+0.87%`) | `408.24 → 406.13` *(flat ±0.5%)* | `1.72 →` **`1.70 ms`** (`-1.19%`) |
+
+*(Note: Paired Stack v11 baseline runs higher than earlier un-muted captures due to `--mute` dummy audio output during `tf2bench compare`; both pairs reversed `cand→base` / `base→cand` order and beat Stack v11 cleanly on every launch.)*
+
+### Headline Full-Stack Gains vs. Pure Vanilla `mastercomfig 9.100.1 low` (Earlier Stack v11 Captures)
 
 | Benchmark | Vanilla `mastercomfig 9.100.1 low` | **Stack v11** | Avg Gain | 1% Low | 0.1% Low | Max Frametime |
 |---|---:|---:|---:|---:|---:|---:|
@@ -47,11 +56,27 @@ Every single optimization in this pack has been:
 ## Fair-Play & Minimum-Latency Guarantees
 - **`mat_forcehardwaresync 1` preserved** (`cmaterialsystem.cpp:3490`) — zero extra queued-frame input lag; real low-latency audio mixing (`snd_mixahead 0.025`).
 - Zero `$ignorez`/wallhacks; fences, grates, glass, foliage, payload carts, signs, and gameplay overlays stay intact.
-- Spy cloak shimmer (`spy_invis` + `$cloakPassEnabled 1`) preserved on all `223` player body VMTs, plus `disguise.pcf` & `effects/smoke/smokelit.vmt` untouched.
+- Spy cloak shimmer (`spy_invis` + `$cloakPassEnabled 1`) preserved on all `223` player body VMTs, plus `disguise.pcf` & `effects/smoke/smokelit.vmt` kept pristine vanilla (also honoring `casual-pre-loader`'s `update_materials` fair-play guard on `disguise.pcf`).
 - **Verified working ÜberCharge fade-out Fresnel flashing** in both Package 2 and Package 6 even with `mat_bumpmap 0; mat_phong 0`.
+- **Crystal-clear RED/BLU normal, Über, and Dispenser heal beams** in Package 3 (`medicgun_beam.pcf` selects `*_trail_stage1` / `*_trail` with `max_particles=16`).
 - **No missing merc feet** and **disguised-Spy tell preserved**: `9` gameplay wearables + `56` Scout/Demo shoe-hiding cosmetics stay intact; `11` head/hat/headphones/dogtags/backpack/grenades bodygroups are locked to stock mesh 0 via `sznameindex + 1` + `base` bit-shift (`nummodels` untouched, Pyro's `"head"` attachment intact, `medic_backpack` unlocked, Medic hose bones intact).
+- **Explicit minor trade-offs called out**: `HudWeaponSelection` is pinned off-screen (assumes `hud_fastswitch 1`; Engineer PDA & Spy Disguise menus are separate panels and stay 100% intact); `cart_flashinglight*` retirement removes the Payload cart's & Mini-Sentry's flashing light sprite (Mini-Sentry model, beacon dome, beep, and neon skin remain intact); `speech_mediccall*` retires the 3D overhead Medic-call particle bubble (Medic still sees the 2D HUD `HudMedicCallerPanel` arrow).
 
 ---
+
+## What's New in Stack v12 (Custom `client.so` v2 Deep X-Ray Pass)
+- **Fixed `pLinearBones` desync + live `CBoneMergeCache` `0x0007ff00` escalations (Package 2)**:
+  - `bone_setup.cpp:483` reads `pLinearBones->flags(i)` directly whenever `studiohdr2_t::linearboneindex != 0` (true on all 9 mercs!), meaning Stack v11 had **101 dead bones** (`medal_bone`, `mvm`, `prop_bone*`, `prp_helmet`, `bip_dogtag_*`, etc.) still active in `pLinearBones`! Stack v12 syncs `mstudiolinearbone_t::flags` on every bone across all MDLs (`bone_fixes=392`).
+  - Live `client.so` `.models.csv` bone-mask traces caught `CBoneMergeCache::UpdateCache()` (`bone_merge_cache.cpp:95-99`) escalating entire merc skeletons to **`0x0007ff00` (`BONE_USED_BY_ANYTHING`)** whenever a weapon/wearable matched a merc bone lacking `BONE_USED_BY_BONE_MERGE`: Vaccinator `c_medigun_defensepack.mdl` (`medic.mdl` 92→50 bones, **`-3.57 us/f` + `-2.75 us/f` on Medic beams!**), Thermal Thruster `c_rocketpack.mdl` (`pyro.mdl` 76→46 bones, **`-4.62 us/f`**), `xms_scout_elf_sneakers*.mdl` / `ai_legs.mdl` (`scout.mdl` 78→39 bones, **`-1.83 us/f`**), Cow Mangler (`soldier.mdl` 86→31 bones), `dec15_shin_shredders.mdl` (`demo.mdl`), and 15 dead `flags=0` fingers on `c_v_ludmila.mdl` (`heavy`). Also sets `STUDIOHDR_FLAGS_STATIC_PROP` on `18` verified identity 1-bone `w_models` and zeroes unused auxiliary counts on Package 1's null template.
+- **Fixed `medicgun_beam.pcf` clarity bug + retired missed combat-PCF clutter & optimized `disguise.pcf` (Package 3)**:
+  - Fixed `keep_n` treating `max_particles == 0` containers with vestigial renderers as leaf emitters (which previously hid `medicgun_beam_blue_invun` & `dispenser_heal_blue`) and sorted `medicgun_beam.pcf` children to prefer `*_trail_stage1` / `*_trail` (`max=16`) over `drips`/`healing` — **both restoring clean RED/BLU/Dispenser heal beams AND cutting `medicgun_beam_red/blue` by `-5.3 us/f`!**
+  - Instant-retired `speechbubbles.pcf` + `teleported_fx.pcf` (verified safe via `CParticleProperty::StopEmission` `FindEffect()` check at `particle_property.cpp:259`) and retired `538` clutter defs inside combat PCFs (`speech_mediccall*`, `killstreak_t*`, `cart_flashinglight*`, `achieved`, `taunt_gasblast_*`, `halopoint`, `dxhr_sniper_muzzleflash`); kept `disguise.pcf` pristine vanilla (as `casual-pre-loader`'s `update_materials` fair-play guard intentionally blocks structural edits to `disguise.pcf`). Total `ParticleMgr::Simulate` cut **`-17.8 us/f` (`-34.2 us` p99)** on `swift.dem` and **`-7.1 us/f`** on `sbmrk24.dem`.
+- **Deep VGUI2 HUD trim in BOTH Package 5a (Stock HUD) & Package 5b (`technohud`)**:
+  - Replaced `_disable_vdf_blocks()` with a depth-independent brace-balanced VDF parser.
+  - Pinned `HudWeaponSelection` off-screen via `NoScopeAnchor` (survives `CHudWeaponSelection::ApplySchemeSettings()` `SetBounds` reset, cutting `~11 us/f` on `swift.dem` -> `0.00 us/f`).
+  - Clamped `itempanel` to `0×0` + `resize_to_text 0` + `name_only 1` in `freezepanel_basic.res`, `spectator.res`, and `spectatortournament.res` (eliminating `303–388 us` death-cam spikes & `4–5.5 us/f` average while preserving `F`-key `hudinspectpanel.res`).
+  - Disabled invisible `alpha 0` panels still painted every frame (`RankUpLabel`/`RankUpShadowLabel` on Stock & `technohud`; full-screen `HitMarker` on `technohud`, because PC `Panel::PaintTraverse` does not early-out on `alpha == 0`) plus all missed drop-shadows (`26` disabled subpanels total). Total `VGui_DrawHud` cut **`-21.4 us/f` (`-40.1 us` p99)** on `swift.dem` and **`-11.8 us/f` (`-21.9 us` p99)** on `sbmrk24.dem`.
+- **Added optional commented VGUI toggles to `autoexec_fps_overrides.cfg`**: `hud_saytext_time 0` / `cl_enable_text_chat 0` (`HudChatHistory` is the #1 remaining HUD panel at `9.0–10.2 us/f`) and `tf_spec_xray_disable 1` (`HudSpectatorExtras`, `2.2–3.0 us/f`).
 
 ## What's New in Stack v11 (Source-Code Audit & Zero-Config-Dump Overhaul)
 - **Fixed ÜberCharge fade-out Fresnel flashing in BOTH Package 2 & Package 6**: `vertexlitgeneric_dx9_helper.cpp:670-750` only enables `SELFILLUMFRESNEL` (`c11`) when `bHasBump || bHasDiffuseWarp`. Retaining `$lightwarptexture` + `InvulnLevel` on Package 2's 54 `*_invun*.vmt` files and adding `$lightwarptexture` to Package 6's `_quake_uber_vmt` restores genuine flashing even under `mat_bumpmap 0; mat_phong 0` while skipping lightwarp sampling (`line 692, 1099`).
@@ -66,14 +91,14 @@ Every single optimization in this pack has been:
 
 | Package | Type | What It Does |
 |---|---|---|
-| `tf2fps_01_nohats_ultra` | Addon (`Model`) | `10,966` 0-BP, 0-texture, 0-bbox, 0-fps, `STUDIO_SNAP`, `__null__`-bone, `STATIC_PROP` null MDLs + `2,465` 0-solid PHYs. Preserves 9 gameplay wearables + 56 Scout/Demo shoe MDLs. |
-| `tf2fps_02_players_weapons_materials` | Addon (`Skin`) | Co-packaged `726` patched MDLs (0 flex/jiggle/proc/IK, `11,023` `STUDIO_SNAP` seqs, `95` dead bones trimmed, `11` stock bodygroups locked) + `1,537` VMTs keeping `spy_invis` & Uber fade flashing + `57` `$no_draw` overrides + `67` stock & BSP `$forcecheap 1` water VMTs. |
-| `tf2fps_03_clean_comp_particles` | Particles | `135` DMX-GC'd PCFs (`26.03 → 7.18 MB`, `0` overflows, `disguise.pcf` untouched): `85` instant-retire + `7` persist-safe clutter PCFs, `43` Clean-Comp combat PCFs (zero-smoke explosions, compact translucent flames, minimal burning embers). |
+| `tf2fps_01_nohats_ultra` | Addon (`Model`) | `10,966` 0-BP, 0-texture, 0-bbox, 0-aux-header, 0-fps, `STUDIO_SNAP`, `__null__`-bone, `STATIC_PROP` null MDLs + `2,465` 0-solid PHYs. Preserves 9 gameplay wearables + 56 Scout/Demo shoe MDLs. |
+| `tf2fps_02_players_weapons_materials` | Addon (`Skin`) | Co-packaged `726` patched MDLs (0 flex/jiggle/proc/IK, `11,023` `STUDIO_SNAP` seqs, `392` bone/pLinearBones/CBoneMergeCache escalation fixes, `18` identity 1-bone `STATIC_PROP` `w_models`, `11` stock bodygroups locked) + `1,537` VMTs keeping `spy_invis` & Uber fade flashing + `57` `$no_draw` overrides + `67` stock & BSP `$forcecheap 1` water VMTs. |
+| `tf2fps_03_clean_comp_particles` | Particles | `135` DMX-GC'd PCFs (`26.03 → 6.74 MB`, `0` overflows, `disguise.pcf` untouched): `87` instant-retire + `5` persist-safe clutter PCFs, `43` Clean-Comp combat PCFs (`538` clutter defs retired, fixed `medicgun_beam.pcf` RED/BLU/Dispenser beams, zero-smoke explosions, compact translucent flames). |
 | `tf2fps_04_flat_world_props` | Addon (`Texture`) | Quake-contrast muted flat world, static props, custom BSP models & dark-slate skybox across stock VPKs + all installed `.bsp` pakfiles (`9,637` VMTs, `7,522` 136B `4×4` DXT1 VTFs, `149` grime `$no_draw`). Preserves fences, grates, glass, foliage, payloads, signs, and gameplay overlays. |
-| `!00_tf2fps_stock_hud_fixes` | HUD (`Hud`) | Standalone override for **Stock Valve HUD** (`sv_pure 2` safe): 1440p `CTFTeamStatus` `181/4/1` fix + Zero-Refract Sniper No-Scope (keeping `HudScopeCharge`). |
-| `!00_tf2fps_lean_technohud` | HUD (`Hud`) | Non-destructive override for **`technohud`**: 1440p `CTFTeamStatus` `181/4/1` fix + Zero-Refract Sniper No-Scope + stripped looping animations + 12 hidden/duplicate subpanels disabled. |
+| `!00_tf2fps_stock_hud_fixes` | HUD (`Hud`) | Standalone override for **Stock Valve HUD** (`sv_pure 2` safe): 1440p `CTFTeamStatus` `181/4/1` fix, off-screen `HudScope` (keeping `HudScopeCharge`) + `HudWeaponSelection` (`hud_fastswitch 1`), `0×0` FreezePanel/Spectator `itempanel`, and disabled `alpha 0` `RankUp*` labels. |
+| `!00_tf2fps_lean_technohud` | HUD (`Hud`) | Non-destructive override for **`technohud`**: all Stock HUD fixes + stripped looping animations + `26` heavy, invisible (`HitMarker`/`RankUp*`), and duplicate drop-shadow subpanels disabled. |
 | `tf2fps_06_quake_brightskins` | Addon (`Skin`) | Optional Quake High-Contrast Team Neon brightskins (`191` VMTs + `20` DXT5/DXT1 VTFs): all 9 classes w/ triangle-exact 2-tone heads, working Uber Fresnel flashing, plus neon Stickies, Pipes/Cannonballs, and Engineer buildings. Native `sv_pure 1` under `console/`. |
-| `autoexec_fps_overrides.cfg` | Cvars | Minimal, zero-config-dump overrides strictly beyond vanilla `mastercomfig low` (`~15` audited ConVars with inline `tf2_src` citations). |
+| `autoexec_fps_overrides.cfg` | Cvars | Minimal, zero-config-dump overrides strictly beyond vanilla `mastercomfig low` (`~15` audited ConVars + optional commented chat/spec-xray toggles with inline citations). |
 
 ---
 

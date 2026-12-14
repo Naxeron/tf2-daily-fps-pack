@@ -1,4 +1,4 @@
-# Inside TF2 Casual Daily-Driver Stack v11: Source Engine Mechanics, Verified Citations & Isolated Ablations
+# Inside TF2 Casual Daily-Driver Stack v12: Source Engine Mechanics, Verified Citations & Isolated Ablations
 
 This document is an **educational Source Engine reference**, not a "trust me bro" config dump. Every binary asset patch, HUD fix, and ConVar in `tf2-daily-fps-pack` is:
 
@@ -25,6 +25,7 @@ This document is an **educational Source Engine reference**, not a "trust me bro
 10. [ConVars & Tweaks We Audited and Cut (Zero Config-Dump Policy)](#10-convars--tweaks-we-audited-and-cut-zero-config-dump-policy)
 11. [Complete Isolated Ablation Tables & VPROF CPU Budget Breakdown](#11-complete-isolated-ablation-tables--vprof-cpu-budget-breakdown)
 12. [Bonus: How Far Can `sv_cheats 0` Go? The `2,198 FPS` Theoretical Ceiling](#12-bonus-how-far-can-sv_cheats-0-go-the-2198-fps-theoretical-ceiling)
+13. [Stack v12 Deep X-Ray: Custom Instrumented `client.so` Discoveries & Verified Gains](#13-stack-v12-deep-x-ray-custom-instrumented-clientso-discoveries--verified-gains)
 
 ---
 
@@ -573,3 +574,61 @@ Five extra Source Engine mechanics uncovered at the ceiling:
 3. **Zero-Persistence Particle Extinction**: retiring all 136 PCFs dropped `CParticleMSG::UpdateNewEffects` to `0.000 ms/f`.
 4. **Narrow-Frustum Aspect Culling (`-windowed -noborder -w 1 -h 1440` + `fov_desired 20`)**: `ScaleFOVByWidthRatio()` ([`game/client/view.cpp:1000`](https://github.com/OthmanAba/TeamFortress2/blob/master/tf2_src/game/client/view.cpp#L1000)) collapses horizontal FOV to `0.056°`, cutting `CViewRender::RenderView` from `0.625 → 0.130 ms/f`.
 5. **Thread-Pool Pruning & 7800X3D `prefcore` Affinity**: once bones/particles/models are zeroed, `-threads 1`, `r_threaded_particles 0`, `r_queued_* 0`, `studio_queue_mode 0`, `dxvk.numCompilerThreads=1`, `taskset -c 1,3,5,7`, and `MESA_VK_WSI_PRESENT_MODE=mailbox` hit **`2,198.31 FPS`** (`0.422 ms/f` main thread).
+
+---
+
+## 13. Stack v12 Deep X-Ray: Custom Instrumented `client.so` Discoveries & Verified Gains
+
+Standard Valve `--vprof` stops at coarse function totals (`SetupBones`, `ParticleMgr::Simulate`, `VGui_DrawHud`). To expose the remaining per-asset bottlenecks on top of Stack v11, we built a custom instrumented 64-bit `client.so` (`source-sdk-2013` branch `tf2bench-prof`, profiler v2) integrated into `tf2bench --client-trace`, recording per-frame sub-stages (`OnRenderStart`, `View_Render`, `SetupBones`, `DrawModel`), per-HUD-panel self paint time, per-particle-effect simulation time, per-`(classname, model)` `SetupBones`/`DrawModel` + bitwise-OR'd live `boneMask`, and per-entity-class `ClientThink`/`Simulate`/`OnDataChanged` spikes.
+
+### 13.1 Model & Bone-Setup Discoveries (Package 1 & Package 2)
+
+1. **`mstudiolinearbone_t::flags` Desync Bug (101 Dead Merc Bones Left Active in Stack v11)**:
+   - In `public/bone_setup.cpp:483`, whenever a model has a `studiohdr2_t::linearboneindex` table (`pLinearBones != NULL` — true on **all 9 stock merc MDLs**!), `InitPose` / `AccumulatePose` / `BuildTransformations` test `pLinearBones->flags(i) & boneMask` directly instead of `pBone(i)->flags` (which `CStudioHdr::m_boneFlags` reads at `public/studio.cpp:781`).
+   - Stack v11 only patched `mstudiobone_t::flags` (`off + 160`), leaving `9–15` dead cosmetic/taunt/prop bones per merc (`101` total across all 9 classes) still active in `pLinearBones`! Stack v12 locates `studiohdr2index` (`+400`) → `linearboneindex` (`+16`) → `flagsindex` (`+4`) and keeps every bone flag synced unconditionally (`bone_fixes=392`), dropping `SetupBones` on **every single merc** (`pyro`, `spy`, `sniper`, `soldier`, `scout`, `medic`).
+2. **Live `CBoneMergeCache::UpdateCache()` `0x0007ff00` (`BONE_USED_BY_ANYTHING`) Escalations**:
+   - In `game/client/bone_merge_cache.cpp:95-99`, if *any* bone in a bone-merged weapon or wearable matches a parent merc bone lacking `BONE_USED_BY_BONE_MERGE` (`0x00040000`), `m_nFollowBoneSetupMask` escalates to **`BONE_USED_BY_ANYTHING` (`0x0007ff00`)**, forcing `SetupBones()` to blend and transform all `73–92` bones (including LOD0 fingers/face/props) instead of `26–50`.
+   - Live `.models.csv` bone-mask traces caught three active escalations in-game and a full static scan found six total:
+     - **Vaccinator** `c_medigun_defensepack.mdl` → `medic.mdl` (`prp_hippouch_0_b`, `92 → 50` bones): **`medic.mdl` `25.90 → 22.33 us/f` (`-3.57 us/f`)** + **`-2.75 us/f`** inside `medicgun_beam_attrib_overheal_blue` / `medicgun_invulnstatus_fullcharge_blue` (whose `UpdateControlPoint()` triggers `SetupBones`!) on `swift.dem`.
+     - **Thermal Thruster** `c_rocketpack.mdl` → `pyro.mdl` (`prp_fueltank`, `76 → 46` bones): **`pyro.mdl` `34.91 → 30.30 us/f` (`-4.62 us/f`)** on `sbmrk24.dem`.
+     - **Elf Sneakers / `ai_legs`** `xms_scout_elf_sneakers*.mdl` & `ai_legs.mdl` → `scout.mdl` (`hlp_forearm_l/r`, plus 30 unused finger bones unlinked on `ai_legs.mdl`; `78 → 39` bones): **`scout.mdl` `13.21 → 11.38 us/f` (`-1.83 us/f` bones, `-1.68 us/f` draw)** on `sbmrk24.dem`.
+     - **Cow Mangler** `c_drg_cowmangler.mdl` → `soldier.mdl` (`handle_bone`, `86 → 31` bones), **Shin Shredders** `dec15_shin_shredders.mdl` → `demo.mdl` (`bip_crotchflap_0`, `bip_hippouch_0`), and **Ludmila** `c_v_ludmila.mdl` → `heavy.mdl` (`15` dead `flags=0` left-hand finger bones unlinked via `sznameindex + 1`).
+3. **Safe Identity 1-Bone `STATIC_PROP` `w_models` & Zeroed Auxiliary Null-MDL Headers**:
+   - Older projectiles (`w_rocket`, `w_grenade_*`, `w_stickybomb`) bake non-identity `pos`/`quat` offsets into bone 0, so forcing `STUDIOHDR_FLAGS_STATIC_PROP` blindly breaks orientation. Checking `|pos| < 1e-3 && |abs(quat.w) - 1| < 1e-3` safely fast-paths `18` identity 1-bone `w_models`. Package 1's null template also zeroes all remaining unused `studiohdr_t` counts (`164, 240, 248, 260..300, 316, 320, 336`).
+
+### 13.2 Particle Discoveries & Medigun Beam Clarity Fix (Package 3)
+
+1. **`medicgun_beam.pcf` Beam-Clarity Fix + Speedup**:
+   - Auditing the top remaining particle (`medicgun_beam_blue` / `medicgun_beam_red`) uncovered two subtle bugs inherited from earlier packs: (a) `medicgun_beam_blue_invun` and `dispenser_heal_blue` have `max_particles == 0` with a vestigial unused `render_animated_sprites`, so `keep_n = 0 if has_renderers` dropped their children completely (making BLU Über and BLU Dispenser beams invisible); (b) keeping `children[:1]` blindly kept `drips` on RED and `healing` on BLU instead of the actual continuous heal beam (`*_trail_stage1` / `*_trail`).
+   - Requiring `cur_max > 0` for `has_renderers` and sorting Medigun children to prefer `("trail_stage1", "_trail", "stage1", "healing")` with `max_particles_cap=16` **restores crystal-clear RED/BLU normal, Über, and Dispenser heal beams AND cuts `medicgun_beam_red` (`8.66 → 4.63 us/f`) and `medicgun_beam_blue` (`1.46 → 0.20 us/f`) by `-5.29 us/f`**!
+2. **Off-Screen `SetupBones`-Triggering Clutter Retired Safely**:
+   - `CParticleProperty::StopEmission(pEffect)` (`game/shared/particle_property.cpp:259`) always validates `FindEffect(pEffect) != -1` before dereferencing, so `speechbubbles.pcf` (`m_pSaveMeEffect`, `c_tf_player.cpp:8215`) and `teleported_fx.pcf` (`m_pTeleporterEffect`, `c_tf_player.cpp:5163`) safely instant-retire.
+   - `particles_manifest.txt` also loads `item_fx.pcf` *after* `speechbubbles.pcf`, overriding `speech_mediccall*` (`5.22 us/f` on `swift`, `2.81 us/f` on `sbmrk24`). Retiring `538` clutter defs across combat PCFs (`speech_mediccall*`, `speech_medichurt*`, `killstreak_t*`, `cart_flashinglight*`, `achieved`, `taunt_gasblast_*`, `pyrotaunt*`, `halopoint`, `dxhr_sniper_muzzleflash`, `muzzle_dragons_fury`) eliminates all of them cleanly (`0.00 us/f`).
+3. **Why `disguise.pcf` Stays Pristine Vanilla**:
+   - Even though `disguise.pcf` costs `~0.9–1.7 us/f` in isolation, `casual-pre-loader`'s fair-play anti-cheat guard (`core/handlers/pcf_handler.py:update_materials`) intentionally preserves vanilla `disguise.pcf`'s structure and only copies `material` attributes onto it—so keeping `disguise.pcf` untouched prevents `vgui/white` flash artifacts and preserves full Spy disguise smoke visibility.
+
+### 13.3 VGUI2 HUD Discoveries (Package 5a & Package 5b)
+
+Per-panel self-paint tracing revealed that on `swift.dem`, only `~15%` of `VGui_DrawHud` (`99.6 us/f`, peak `990 us`) was core gameplay HUD:
+1. **`HudWeaponSelection` (`~11 us/f` on `swift`, `176 us` peak)**: Even with `hud_fastswitch 1`, `CHudWeaponSelection::ShouldDrawInternal()` (`tf_hud_weaponselection.cpp:345`) draws `modelpanel0..2`, `namelabel`, `itemmodelpanel`, and `LoadingSpinner` on ~51% of all frames, and `ApplySchemeSettings()` (`line 902`) hardcodes `SetBounds(0, 0, screenWide, screenTall)`. Pinning `HudWeaponSelection` to `NoScopeAnchor` (identical to `HudScope`) clips out every child panel (`0.00 us/f`) while `FastWeaponSwitch()`/`SelectSlot()` and the independent Engineer PDA / Spy Disguise menus keep working identically.
+2. **FreezePanel & Spectator `itempanel` (`4.5–5.5 us/f` + `303–388 us` spikes)**: Both `CTFFreezePanel` (`tf_hud_freezepanel.cpp:489`) and `CTFSpectatorGUI` (`tf_spectatorgui.cpp:1011`) show a `CItemModelPanel` with `resize_to_text 1`. Clamping `"itempanel"` in `freezepanel_basic.res`, `spectator.res`, and `spectatortournament.res` to `wide 0`, `tall 0`, `resize_to_text 0`, `name_only 1`, `xpos 9999` drops `attriblabel`, `namelabel`, `ItemModelPanel`, and `ItemLabel` to **`0.00 us/f`** (and eliminates the `303–388 us` spikes) while leaving `F`-key `hudinspectpanel.res` untouched.
+3. **Invisible `alpha 0` Panels & Depth-Independent Shadow Disabling**: PC `Panel::PaintTraverse` does not early-out on `alpha == 0` (`Panel.cpp:1152` is `#ifdef IsXbox()`), so `RankUpLabel`/`RankUpShadowLabel` (`0.54–0.73 us/f` on Stock & `technohud`) and full-screen `HitMarker` (`0.40–0.59 us/f` on `technohud`) painted every frame invisibly. Upgrading `_disable_vdf_blocks()` to a brace-balanced depth-independent parser disables all of them plus all missed drop-shadows (`26` subpanels in `technohud`), cutting `VGui_DrawHud` by **`-21.4 us/f` (`-40.1 us` p99)** on `swift.dem` and **`-11.8 us/f` (`-21.9 us` p99)** on `sbmrk24.dem`.
+4. **Remaining Tail Spike & Optional Trade-Offs Documented**:
+   - The `8.3–8.5 ms` max spike at tick `1619` on `swift.dem` was isolated to `C_TFPlayer::OnDataChanged` (`4.37 ms`) → `OnPlayerClassChange()` (`c_tf_player.cpp:5257`) reloading class HUD meter `.res` files when switching Scout → Demoman.
+   - `HudChat/HudChatHistory` (`9.0–10.2 us/f`, #1 remaining panel) and `HudSpectatorExtras` (`2.2–3.0 us/f`) carry social/gameplay trade-offs and are included as commented optional toggles in `autoexec_fps_overrides.cfg`.
+
+### 13.4 Verified Stack v11 → Stack v12 Benchmarks (`2560×1440`, `mat_forcehardwaresync 1`)
+
+#### Instrumented Custom `client.so` v2 Diffs (Exact Stage Attribution)
+
+| Demo | Stack v11 | **Stack v12** | Client CPU Delta | `VGui_DrawHud` | `ParticleMgr::Simulate` | `SetupBones` |
+|---|---:|---:|---:|---:|---:|---:|
+| **`swift.dem`** | `739.23 FPS` (`1.182 ms`) | **`765.87 FPS`** (`1.138 ms`) | **`-44 us/f`** (`+26.64 FPS`) | `99.6 → 78.1` (**`-21.4`**, p99 `-40.1`) | `76.0 → 58.2` (**`-17.8`**, p99 `-34.2`) | `139.0 → 128.8` (**`-10.1`**) |
+| **`sbmrk24.dem`** | `541.34 FPS` (`1.177 ms`) | **`554.91 FPS`** (`1.143 ms`) | **`-34 us/f`** (`+13.57 FPS`) | `60.8 → 48.9` (**`-11.8`**, p99 `-21.9`) | `59.2 → 52.2` (**`-7.1`**, p99 `-4.5`) | `147.9 → 140.2` (**`-7.7`**) |
+
+#### Un-instrumented Real-Time MangoHud Paired A/B (`tf2bench compare`, Stock `client.so`, 2 Randomized Pairs, `--mute`)
+
+| Demo | Stack v11 *(paired base)* | **Stack v12** *(paired cand)* | Avg Delta | 1% Low | 0.1% Low | p99 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| **`sbmrk24.dem`** | `874.02 FPS` | **`891.99 FPS`** | **`+17.97 (+2.06% ± 0.17%)`** | `495.95 →` **`500.84`** (`+0.99%`) | `405.61 →` **`411.58`** (`+1.47%`) | `1.84 →` **`1.82 ms`** (`-0.92%`) |
+| **`swift.dem`** | `859.33 FPS` | **`872.77 FPS`** | **`+13.44 (+1.57% ± 0.31%)`** | `535.94 →` **`540.61`** (`+0.87%`) | `408.24 → 406.13` *(flat ±0.5%)* | `1.72 →` **`1.70 ms`** (`-1.19%`) |

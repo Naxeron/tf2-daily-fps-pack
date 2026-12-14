@@ -1,28 +1,33 @@
 #!/usr/bin/env python3
-"""Standalone pure-Python builder for TF2 Casual Daily-Driver Stack v11 (casual-pre-loader ready).
+"""Standalone pure-Python builder for TF2 Casual Daily-Driver Stack v12 (casual-pre-loader ready).
 
 Zero third-party dependencies (Python 3.11+ stdlib only). Every binary patch and ConVar is backed
-by exact 2020 Source Engine (`tf2_src`) citations and isolated `tf2bench` ablations against vanilla
+by exact Source Engine (`tf2_src` / `source-sdk-2013`) citations, instrumented custom `client.so`
+per-stage/HUD/particle/model X-ray traces, and isolated `tf2bench` ablations against vanilla
 `mastercomfig 9.100.1 low` (see `OPTIMIZATIONS.md`).
 
 Generates self-contained addon folders and ready-to-import `.zip` archives under `dist/`:
 
-  1. tf2fps_01_nohats_ultra               (Addon: 0-BP/0-bbox/__null__/STATIC_PROP/0-fps cosmetics, festivizers, gibs;
-                                           preserves functional gameplay wearables & Scout/Demo shoe-hiding cosmetics)
-  2. tf2fps_02_players_weapons_materials  (Addon: co-packaged 0-IK/flex/proc-bone + STUDIO_SNAP + dead-bone-trimmed MDLs
-                                           + locked stock head/hat/headphones/dogtags/backpack/grenades bodygroups +
+  1. tf2fps_01_nohats_ultra               (Addon: 0-BP/0-bbox/__null__/STATIC_PROP/0-fps/0-aux-headers cosmetics,
+                                           festivizers, gibs; preserves gameplay wearables & Scout/Demo shoe cosmetics)
+  2. tf2fps_02_players_weapons_materials  (Addon: co-packaged 0-IK/flex/proc-bone + STUDIO_SNAP + dead-bone-trimmed +
+                                           CBoneMergeCache 0x0007ff00-escalation-fixed [w/ synced pLinearBones] +
+                                           1-bone identity STATIC_PROP w_model MDLs + locked stock bodygroups +
                                            stripped VMTs keeping spy_invis & Uber InvulnLevel Fresnel flashing +
                                            $no_draw overlays/glare/smoke/BSP-clutter + $forcecheap 1 stock & BSP water)
-  3. tf2fps_03_clean_comp_particles       (Particles: 135 DMX-GC'd PCFs, 0/135 VPK overflows, disguise.pcf untouched;
-                                           case-insensitive + legacy operator stripping, zero-smoke explosions, compact
-                                           translucent Pyro flames & minimal burning-player embers)
+  3. tf2fps_03_clean_comp_particles       (Particles: 135 DMX-GC'd PCFs, 0 VPK overflows, disguise.pcf untouched
+                                           for casual-pre-loader anti-cheat compatibility; instant-retire
+                                           speechbubbles/teleported_fx + surgical combat-PCF clutter retirement
+                                           [killstreak_t*, achieved, taunt_*, cart_flashinglight*, speech_mediccall*] +
+                                           fixed medicgun_beam.pcf RED/BLU/Dispenser beams; zero-smoke explosions)
   4. tf2fps_04_flat_world_props           (Addon: CleanTF2+-style Quake-contrast muted flat world & static props,
                                            matte dark-slate skybox, selective stock+BSP grime removal & BSP-packed
                                            map/custom-model textures using 136-byte 4x4 DXT1 VTFs + stripped VMTs)
   5a. !00_tf2fps_stock_hud_fixes          (HUD override for Stock Valve HUD: 1440p CTFTeamStatus 181/4/1 zero-hitch fix
-                                           + zero-refract pin_to_sibling Sniper No-Scope keeping HudScopeCharge)
-  5b. !00_tf2fps_lean_technohud           (HUD override for technohud: 1440p CTFTeamStatus 181/4/1 fix + zero-refract
-                                           Sniper No-Scope + stripped looping animations & 12 heavy/duplicate subpanels)
+                                           + zero-refract No-Scope & off-screen HudWeaponSelection [hud_fastswitch 1] +
+                                           0x0 FreezePanel itempanel [kills 300-400us spikes] + hidden RankUp* labels)
+  5b. !00_tf2fps_lean_technohud           (HUD override for technohud: all Stock HUD fixes + stripped looping animations,
+                                           invisible alpha=0 HitMarker disabled, and all heavy/duplicate shadow panels)
   6. tf2fps_06_quake_brightskins          (Optional Addon: Quake High-Contrast Team Neon + Hybrid 80% DXT5 alpha
                                            self-illum brightskins across all 9 classes w/ triangle-exact 2-tone heads,
                                            working Uber Fresnel fade-flashing, plus neon Stickies/Pipes/Buildings)
@@ -830,11 +835,32 @@ CLUTTER_PCFS = (
 )
 
 RAW_PTR_PERSISTENT_TOKENS = (
-    "medicgun", "speechbubbles", "teleported_fx", "teleport_status",
+    "medicgun", "teleport_status",
     "bombinomicon", "passtime", "flamethrower_mvm", "rockettrail",
     "crit", "burningplayer", "soldierbuff", "flag_particles",
     "powerups", "flamethrower", "class_fx",
 )
+# Note: speechbubbles (m_pSaveMeEffect, c_tf_player.cpp:8215) and teleported_fx
+# (m_pTeleporterEffect, c_tf_player.cpp:5163) only call ParticleProp()->StopEmission(),
+# which checks FindEffect() first (particle_property.cpp:259), so both safely instant-retire!
+
+# Clutter/cosmetic/taunt/muzzle definitions hidden inside otherwise combat-relevant PCFs
+# (discovered via instrumented client.so per-particle Update/Simulate traces; all fire-and-forget).
+COMBAT_PCF_RETIRE_PREFIXES: dict[str, tuple[str, ...]] = {
+    "item_fx.pcf": (
+        "unusual_", "superrare_", "superare_", "killstreak_",
+        "speech_mediccall", "speech_medichurt", "halopoint", "taunt_flies",
+    ),
+    "class_fx.pcf": ("killstreak_t", "set_taunt_saharan_spy"),
+    "class_fx_dx80.pcf": ("killstreak_t", "set_taunt_saharan_spy"),
+    "crit.pcf": ("achieved", "mini_firework"),
+    "dxhr_fx.pcf": ("taunt_gasblast_", "dxhr_sniper_muzzleflash", "dxhr_widowmaker_shelleject"),
+    "flamethrower.pcf": ("pyrotaunt", "taunt_pyro_gasblast", "muzzle_dragons_fury"),
+    "flamethrower_dx80.pcf": ("pyrotaunt", "taunt_pyro_gasblast", "muzzle_dragons_fury"),
+    "flamethrower_dx90_slow.pcf": ("pyrotaunt", "taunt_pyro_gasblast", "muzzle_dragons_fury"),
+    "flamethrower_high.pcf": ("pyrotaunt", "taunt_pyro_gasblast", "muzzle_dragons_fury"),
+    "flag_particles.pcf": ("cart_flashinglight",),
+}
 
 
 EXPLOSION_CLUTTER_TOKENS = (
@@ -941,6 +967,8 @@ def _optimize_clean_comp_pcf(
     is_explosion_pcf = pcf_base in ("explosion.pcf", "drg_cowmangler.pcf")
     is_flame_pcf = pcf_base in ("flamethrower.pcf", "drg_pyro.pcf")
     is_burning_pcf = pcf_base == "burningplayer.pcf"
+    is_medigun_pcf = "medicgun" in pcf_base
+    MEDIGUN_PREFER_TOKENS = ("trail_stage1", "_trail", "stage1", "healing")
 
     persist_emit_idx: int | None = None
     if persistent_safe and (is_flame_pcf or is_burning_pcf):
@@ -1042,12 +1070,13 @@ def _optimize_clean_comp_pcf(
                     _set_attr(doc, el, arr_key, AT_ELEMENT_ARRAY, kept)
 
         cur_max = am.get(b"max_particles", (0, 0, 1000))[2]
-        if isinstance(cur_max, int) and cur_max > max_particles_cap:
-            _set_attr(doc, el, b"max_particles", AT_INT, max_particles_cap)
+        eff_max_cap = 16 if (is_medigun_pcf and ("trail" in ename or "stage1" in ename)) else max_particles_cap
+        if isinstance(cur_max, int) and cur_max > eff_max_cap:
+            _set_attr(doc, el, b"max_particles", AT_INT, eff_max_cap)
 
         if b"children" in am:
             children = list(am[b"children"][2])
-            has_renderers = bool(am.get(b"renderers", (0, 0, []))[2])
+            has_renderers = bool(am.get(b"renderers", (0, 0, []))[2]) and isinstance(cur_max, int) and cur_max > 0
             if children:
                 if is_explosion_pcf or is_flame_pcf or is_burning_pcf:
                     children = [c for c in children if not _is_clutter_child(c)]
@@ -1059,6 +1088,14 @@ def _optimize_clean_comp_pcf(
                                 len(EXPLOSION_PREFER_TOKENS),
                             )
                         )
+                elif is_medigun_pcf:
+                    # Prefer the actual continuous heal beam (*_trail_stage1 / *_trail) over drips/muzzle/pluses
+                    children.sort(
+                        key=lambda c: next(
+                            (pi for pi, tok in enumerate(MEDIGUN_PREFER_TOKENS) if tok in _child_info(c)[0]),
+                            len(MEDIGUN_PREFER_TOKENS),
+                        )
+                    )
                 keep_n = 0 if has_renderers else max_children
                 if children[:keep_n] != am[b"children"][2]:
                     _set_attr(doc, el, b"children", AT_ELEMENT_ARRAY, children[:keep_n])
@@ -1120,6 +1157,21 @@ DEAD_PLAYER_BONE_PREFIXES = (
     "prp_legpouch",
     "bip_jacketcollar_",
 )
+
+# Stock Valve CBoneMergeCache::UpdateCache() (bone_merge_cache.cpp:95-99) escalates a parent
+# merc's entire SetupBones mask to BONE_USED_BY_ANYTHING (0x0007FF00) whenever ANY bone-merged
+# weapon/wearable matches a parent bone lacking BONE_USED_BY_BONE_MERGE! Every bone below is
+# ALREADY active at 0x00041300 (hitbox/attachment/LOD2-6 vertices) on its merc MDL, so adding
+# BONE_USED_BY_BONE_MERGE adds 0 extra bones while preventing +30..+55 bone escalations!
+MERC_BONE_MERGE_FIXES: dict[str, set[str]] = {
+    "medic": {"prp_hippouch_0_b"},            # Vaccinator c_medigun_defensepack.mdl (92 -> 50 bones!)
+    "pyro": {"prp_fueltank", "effect_hand_r"},  # Thermal Thruster c_rocketpack.mdl (76 -> 46 bones!)
+    "soldier": {"handle_bone"},               # Cow Mangler c_drg_cowmangler.mdl (86 -> 31 bones!)
+    "scout": {"hlp_forearm_l", "hlp_forearm_r"},  # xms_scout_elf_sneakers*.mdl (78 -> 39 bones!)
+    "demo": {"bip_crotchflap_0", "bip_hippouch_0"},  # dec15_shin_shredders.mdl (prevents +40-bone escalation!)
+    "engineer": {"effect_hand_l", "effect_hand_r"},  # Gunslinger effect_hand attachments
+}
+UNLINK_FINGER_PREFIXES = ("bip_thumb_", "bip_index_", "bip_middle_", "bip_ring_", "bip_pinky_")
 ZERO_SOLID_PHY = struct.pack("<iiii", 16, 0, 0, 0)
 
 # Functional gameplay wearables living under /player/items/ — NEVER null these so
@@ -1207,7 +1259,8 @@ def build_ultra_zero_bp_template(template_mdl: bytes) -> bytes:
     buf = bytearray(template_mdl)
     struct.pack_into("<12f", buf, 104, *([0.0] * 12))
     struct.pack_into("<i", buf, 152, STUDIOHDR_FLAGS_STATIC_PROP | STUDIOHDR_FLAGS_DO_NOT_CAST_SHADOWS)
-    struct.pack_into("<i", buf, 172, 0)
+    struct.pack_into("<i", buf, 164, 0)  # numbonecontrollers
+    struct.pack_into("<i", buf, 172, 0)  # numhitboxsets
     nanim, animidx = struct.unpack_from("<2i", buf, 180)
     if nanim > 0 and animidx > 0 and animidx + nanim * ANIM_SIZE <= len(buf):
         for i in range(nanim):
@@ -1223,11 +1276,9 @@ def build_ultra_zero_bp_template(template_mdl: bytes) -> bytes:
             struct.pack_into("<i", buf, soff + 12, (sflags & ~STUDIO_LOOPING) | STUDIO_SNAP)
             struct.pack_into("<6f", buf, soff + 32, *([0.0] * 6))
             struct.pack_into("<2f", buf, soff + 104, 0.0, 0.0)
-    struct.pack_into("<i", buf, 204, 0)
-    struct.pack_into("<i", buf, 212, 0)
-    struct.pack_into("<i", buf, 220, 0)
-    struct.pack_into("<i", buf, 224, 0)
-    struct.pack_into("<i", buf, 232, 0)
+    for zoff in (204, 212, 220, 224, 232, 240, 248, 260, 268, 276, 284, 292, 300, 316, 320, 336):
+        if zoff + 4 <= len(buf):
+            struct.pack_into("<i", buf, zoff, 0)
     nbones, boneidx = struct.unpack_from("<2i", buf, 156)
     if nbones > 0 and boneidx > 0:
         (name_off,) = struct.unpack_from("<i", buf, boneidx)
@@ -1240,11 +1291,34 @@ def build_ultra_zero_bp_template(template_mdl: bytes) -> bytes:
 
 
 def stamp_ultra_mdl(ultra_template: bytes, orig_mdl: bytes) -> bytes:
+    """Copy original checksum + internal name (bytes 8..76) onto the ultra 0-BP template."""
     buf = bytearray(ultra_template)
     if len(orig_mdl) >= 76:
         buf[8:12] = orig_mdl[8:12]
         buf[12:76] = orig_mdl[12:76]
     return bytes(buf)
+
+
+def _linear_bone_flags_offset(buf: bytearray, nbones: int) -> int | None:
+    """Return byte offset of mstudiolinearbone_t::flags[0] if studiohdr2 has linear bones, else None."""
+    if len(buf) < 404:
+        return None
+    (sh2_idx,) = struct.unpack_from("<i", buf, 400)
+    if not (0 < sh2_idx <= len(buf) - 20):
+        return None
+    (lin_rel,) = struct.unpack_from("<i", buf, sh2_idx + 16)
+    if lin_rel <= 0:
+        return None
+    lin_off = sh2_idx + lin_rel
+    if not (0 < lin_off <= len(buf) - 8):
+        return None
+    lin_nb, flags_rel = struct.unpack_from("<2i", buf, lin_off)
+    if lin_nb != nbones or flags_rel <= 0:
+        return None
+    flags_off = lin_off + flags_rel
+    if flags_off + nbones * 4 > len(buf):
+        return None
+    return flags_off
 
 
 def patch_player_weapon_mdl(
@@ -1255,9 +1329,14 @@ def patch_player_weapon_mdl(
     snap_sequences: bool = True,
     strip_all_proc_bones: bool = True,
     strip_taunt_prop_att_bones: bool = False,
+    add_bonemerge_bones: set[str] | None = None,
+    unlink_zero_flag_bones: bool = False,
+    unlink_finger_bones: bool = False,
+    allow_static_prop_1bone: bool = False,
 ) -> tuple[bytes, int, int, int, int, int, int, int]:
     """Zero flexes, procedural/jiggle bones, IK chains, taunt prop_bone* attachments,
     STUDIO_SNAP + 0 fadein/fadeout/ikrules/iklocks (kills MaintainSequenceTransitions),
+    fix CBoneMergeCache BONE_USED_BY_ANYTHING escalations (syncing mstudiolinearbone_t),
     optional stock head/hat/backpack bodygroup base-shift, & DO_NOT_CAST_SHADOWS."""
     if len(raw) < 356 or raw[:4] != b"IDST":
         return raw, 0, 0, 0, 0, 0, 0, 0
@@ -1273,12 +1352,15 @@ def patch_player_weapon_mdl(
         flex_cleared = nflexdesc + nflexctrl + nflexrules
 
     nbones, boneidx = struct.unpack_from("<2i", buf, 156)
+    lin_flags_off = _linear_bone_flags_offset(buf, nbones) if nbones > 0 else None
     jiggles_cleared = 0
     proc_cleared = 0
     att_bones_cleared = 0
+    merge_fixes = 0
     if nbones > 0 and boneidx > 0 and boneidx + nbones * BONE_SIZE <= len(buf):
         for i in range(nbones):
             off = boneidx + i * BONE_SIZE
+            name_off = struct.unpack_from("<i", buf, off)[0]
             flags, proctype, _procindex = struct.unpack_from("<3i", buf, off + 160)
             new_bflags = flags
             if proctype == STUDIO_PROC_JIGGLE:
@@ -1289,16 +1371,36 @@ def patch_player_weapon_mdl(
                 new_bflags &= ~BONE_ALWAYS_PROCEDURAL
                 struct.pack_into("<3i", buf, off + 160, new_bflags, 0, 0)
                 proc_cleared += 1
+
+            end = buf.find(b"\0", off + name_off)
+            bname = buf[off + name_off:end].decode("ascii", "ignore").lower() if end > off + name_off else ""
+
             if strip_taunt_prop_att_bones and (new_bflags & (BONE_USED_BY_ATTACHMENT | BONE_USED_BY_BONE_MERGE)):
                 if not (new_bflags & (BONE_USED_BY_VERTEX_LOD6 | BONE_USED_BY_HITBOX)):
-                    (noff,) = struct.unpack_from("<i", buf, off)
-                    end = buf.find(b"\0", off + noff)
-                    if end > off + noff:
-                        bname = buf[off + noff:end].decode("ascii", "ignore").lower()
-                        if bname.startswith(DEAD_PLAYER_BONE_PREFIXES):
-                            new_bflags &= ~(BONE_USED_BY_ATTACHMENT | BONE_USED_BY_BONE_MERGE)
-                            struct.pack_into("<i", buf, off + 160, new_bflags)
-                            att_bones_cleared += 1
+                    if bname.startswith(DEAD_PLAYER_BONE_PREFIXES):
+                        new_bflags &= ~(BONE_USED_BY_ATTACHMENT | BONE_USED_BY_BONE_MERGE)
+                        att_bones_cleared += 1
+
+            if add_bonemerge_bones and bname in add_bonemerge_bones and not (new_bflags & BONE_USED_BY_BONE_MERGE):
+                new_bflags |= BONE_USED_BY_BONE_MERGE
+                merge_fixes += 1
+
+            if new_bflags != flags:
+                struct.pack_into("<i", buf, off + 160, new_bflags)
+            if lin_flags_off is not None:
+                cur_lin = struct.unpack_from("<i", buf, lin_flags_off + i * 4)[0]
+                if cur_lin != new_bflags:
+                    struct.pack_into("<i", buf, lin_flags_off + i * 4, new_bflags)
+                    merge_fixes += 1
+
+            # Unlink unused dead bones on 3P weapons/wearables (advance sznameindex + 1 without
+            # mutating string table bytes -> Studio_BoneIndexByName returns -1 -> zero escalation!)
+            if len(bname) >= 2 and (
+                (unlink_zero_flag_bones and new_bflags == 0)
+                or (unlink_finger_bones and bname.startswith(UNLINK_FINGER_PREFIXES))
+            ):
+                struct.pack_into("<i", buf, off, name_off + 1)
+                merge_fixes += 1
 
     ik_cleared = 0
     if strip_ik:
@@ -1337,24 +1439,32 @@ def patch_player_weapon_mdl(
                     continue
                 pname = buf[off + name_off:end].decode("ascii", "ignore").lower()
                 if pname in LOCK_TO_STOCK_BODYGROUPS and nummodels > 1:
-                    # Verify submodel 0 actually has meshes (not a default-blank group like rocket/medal)
                     moff = off + modelidx
                     (nmeshes0,) = struct.unpack_from("<i", buf, moff + 72)
                     if nmeshes0 > 0:
-                        # Advance sznameindex by +1 ("head"->"ead") without mutating string bytes
-                        # (preserves shared attachment[0] "head" on pyro.mdl!) so client-side
-                        # FindBodygroupByName() returns -1 and cosmetics can NEVER hide stock parts.
                         if len(pname) >= 2:
                             struct.pack_into("<i", buf, off, name_off + 1)
-                        # Also shift base to 1<<(24+k) while keeping nummodels untouched (.mdl == .dx90.vtx!)
-                        # so any raw server-replicated m_nBody (< 2^24) still divides to submodel 0.
                         struct.pack_into("<i", buf, off + 8, 1 << (24 + bg_locked))
                         bg_locked += 1
 
     (flags,) = struct.unpack_from("<i", buf, 152)
     new_flags = flags | STUDIOHDR_FLAGS_DO_NOT_CAST_SHADOWS
+    # Fast-path 1-bone identity static non-merged w_model projectiles via STUDIOHDR_FLAGS_STATIC_PROP
+    if allow_static_prop_1bone and nbones == 1 and not (new_flags & STUDIOHDR_FLAGS_STATIC_PROP):
+        nanim, animidx = struct.unpack_from("<2i", buf, 180)
+        nseq, _seqidx = struct.unpack_from("<2i", buf, 188)
+        if nanim == 1 and nseq == 1 and animidx > 0 and animidx + ANIM_SIZE <= len(buf) and boneidx > 0:
+            (nf0,) = struct.unpack_from("<i", buf, animidx + 16)
+            px, py, pz = struct.unpack_from("<3f", buf, boneidx + 32)
+            qx, qy, qz, qw = struct.unpack_from("<4f", buf, boneidx + 44)
+            if (
+                nf0 == 1
+                and abs(px) < 1e-3 and abs(py) < 1e-3 and abs(pz) < 1e-3
+                and abs(qx) < 1e-3 and abs(qy) < 1e-3 and abs(qz) < 1e-3 and abs(abs(qw) - 1.0) < 1e-3
+            ):
+                new_flags |= STUDIOHDR_FLAGS_STATIC_PROP
     changed = bool(
-        flex_cleared or jiggles_cleared or proc_cleared or att_bones_cleared
+        flex_cleared or jiggles_cleared or proc_cleared or att_bones_cleared or merge_fixes
         or ik_cleared or seqs_snapped or bg_locked or new_flags != flags
     )
     if new_flags != flags:
@@ -1362,7 +1472,7 @@ def patch_player_weapon_mdl(
     return (
         (bytes(buf) if changed else raw),
         flex_cleared, jiggles_cleared, ik_cleared, bg_locked,
-        seqs_snapped, proc_cleared, att_bones_cleared,
+        seqs_snapped, proc_cleared, att_bones_cleared + merge_fixes,
     )
 
 
@@ -1519,27 +1629,132 @@ def _extract_vmt_tex_refs(text: str) -> list[str]:
     return refs
 
 
+def _find_vdf_block_spans(text: str, block_name: str) -> list[tuple[int, int, int]]:
+    """Return [(header_start, open_brace_idx, close_brace_idx)] for every VDF block named `block_name`
+    at ANY nesting depth, respecting quoted strings and `//` line comments."""
+    spans: list[tuple[int, int, int]] = []
+    # Match quoted `"Name"` or bare `Name` at start of a line (ignoring `//` commented lines)
+    hdr_re = re.compile(
+        r'(?im)^([ \t]*)(?:"' + re.escape(block_name) + r'"|' + re.escape(block_name) + r')'
+        r'(?:[ \t]+\[\$[^\]]+\])?[ \t]*(?://[^\n]*)?\r?\n?[ \t]*\{'
+    )
+    n = len(text)
+    search_pos = 0
+    while search_pos < n:
+        m = hdr_re.search(text, search_pos)
+        if not m:
+            break
+        open_idx = m.end() - 1
+        depth = 0
+        in_str = False
+        i = open_idx
+        close_idx = -1
+        while i < n:
+            ch = text[i]
+            if not in_str and ch == "/" and i + 1 < n and text[i + 1] == "/":
+                nl = text.find("\n", i)
+                if nl < 0:
+                    break
+                i = nl + 1
+                continue
+            if ch == '"' and (i == 0 or text[i - 1] != "\\"):
+                in_str = not in_str
+            elif not in_str:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        close_idx = i
+                        break
+            i += 1
+        if close_idx < 0:
+            break
+        spans.append((m.start(), open_idx, close_idx))
+        search_pos = close_idx + 1
+    return spans
+
+
 def _disable_vdf_blocks(text: str, block_names: tuple[str, ...]) -> tuple[str, int]:
+    """Depth-independent VDF block disabler: sets visible/enabled/wide/tall to 0 (inserting
+    visible/enabled=0 if omitted) across all matching blocks regardless of tab nesting."""
     out = text
     hits = 0
     for name in block_names:
-        pattern = re.compile(
-            r'("' + re.escape(name) + r'"\s*(?://[^\n]*)?\s*\{)(.*?)(\n\t\})',
-            re.DOTALL | re.IGNORECASE,
-        )
-
-        def _repl(m: re.Match[str]) -> str:
-            nonlocal hits
+        spans = _find_vdf_block_spans(out, name)
+        if not spans:
+            continue
+        for _hdr_start, open_idx, close_idx in reversed(spans):
+            body = out[open_idx + 1 : close_idx]
+            has_vis = bool(re.search(r'(?i)"visible"\s+"[^"]*"', body))
+            has_ena = bool(re.search(r'(?i)"enabled"\s+"[^"]*"', body))
+            body = re.sub(r'(?i)("visible"\s+)"[^"]*"', r'\g<1>"0"', body)
+            body = re.sub(r'(?i)("enabled"\s+)"[^"]*"', r'\g<1>"0"', body)
+            body = re.sub(r'(?i)("wide"\s+)"[^"]*"', r'\g<1>"0"', body)
+            body = re.sub(r'(?i)("tall"\s+)"[^"]*"', r'\g<1>"0"', body)
+            extra = ""
+            if not has_vis:
+                extra += '\n\t\t"visible" "0"'
+            if not has_ena:
+                extra += '\n\t\t"enabled" "0"'
+            if extra:
+                body = body.rstrip(" \t") + extra + "\n\t"
+            out = out[: open_idx + 1] + body + out[close_idx:]
             hits += 1
-            body = m.group(2)
-            body = re.sub(r'("visible"\s+)"1"', r'\g<1>"0"', body, flags=re.IGNORECASE)
-            body = re.sub(r'("enabled"\s+)"1"', r'\g<1>"0"', body, flags=re.IGNORECASE)
-            body = re.sub(r'("wide"\s+)"[^"]+"', r'\g<1>"0"', body, flags=re.IGNORECASE)
-            body = re.sub(r'("tall"\s+)"[^"]+"', r'\g<1>"0"', body, flags=re.IGNORECASE)
-            return m.group(1) + body + m.group(3)
-
-        out = pattern.sub(_repl, out)
     return out, hits
+
+
+def _override_vdf_block(text: str, block_name: str, new_body: str) -> tuple[str, bool]:
+    """Replace the inner body of the first VDF block named `block_name`."""
+    spans = _find_vdf_block_spans(text, block_name)
+    if not spans:
+        return text, False
+    _hdr_start, open_idx, close_idx = spans[0]
+    return text[: open_idx + 1] + new_body + text[close_idx:], True
+
+
+NOSCOPE_ANCHOR_VDF = (
+    "\tNoScopeAnchor\n"
+    "\t{\n"
+    '\t\t"ControlName" "EditablePanel"\n'
+    '\t\t"fieldName"   "NoScopeAnchor"\n'
+    '\t\t"xpos"        "9999"\n'
+    '\t\t"ypos"        "9999"\n'
+    '\t\t"wide"        "1"\n'
+    '\t\t"tall"        "1"\n'
+    '\t\t"visible"     "1"\n'
+    '\t\t"enabled"     "1"\n'
+    "\t}\n\n"
+)
+
+
+def _pin_hudlayout_offscreen(text: str, panel_names: tuple[str, ...]) -> tuple[str, int]:
+    """Insert a single off-screen NoScopeAnchor before the earliest matched hudlayout panel,
+    and pin every matched panel to it (survives C++ ApplySchemeSettings SetBounds resets)."""
+    matches: list[tuple[int, int, int, str]] = []
+    for pname in panel_names:
+        spans = _find_vdf_block_spans(text, pname)
+        if spans:
+            hs, oi, ci = spans[0]
+            matches.append((hs, oi, ci, pname))
+    if not matches:
+        return text, 0
+    matches.sort(key=lambda t: t[0])
+    first_hdr = matches[0][0]
+    pin_lines = (
+        '\n\t\t"pin_to_sibling" "NoScopeAnchor"'
+        '\n\t\t"pin_corner_to_sibling" "PIN_TOPLEFT"'
+        '\n\t\t"pin_to_sibling_corner" "PIN_TOPLEFT"\n\t'
+    )
+    out = text
+    has_anchor = "NoScopeAnchor" in out
+    # Apply pin injections from bottom to top so earlier indices remain valid
+    for _hs, _oi, ci, _pname in reversed(matches):
+        out = out[:ci].rstrip(" \t") + pin_lines + out[ci:]
+    # Insert NoScopeAnchor once right before the earliest matched panel
+    if not has_anchor:
+        out = out[:first_hdr] + NOSCOPE_ANCHOR_VDF + out[first_hdr:]
+    return out, len(matches)
 
 
 # ---------------------------------------------------------------------------
@@ -1700,6 +1915,13 @@ def build_all(
             if not (is_player or is_weapon or is_buildable or is_kept_wearable):
                 continue
             orig = misc.read(name)
+            merc_cls = Path(name).stem.lower() if is_base_merc else None
+            is_3p_attach = (
+                (is_weapon or is_kept_wearable)
+                and "/v_models/" not in name
+                and not name.endswith(("_arms.mdl", "_animations.mdl", "c_engineer_gunslinger.mdl"))
+            )
+            is_w_model = name.startswith(("models/weapons/w_models/", "models/workshop/weapons/w_models/"))
             patched, fc, jc, ikc, bgc, sn, pr, ab = patch_player_weapon_mdl(
                 orig,
                 strip_ik=is_player,
@@ -1707,6 +1929,10 @@ def build_all(
                 snap_sequences=True,
                 strip_all_proc_bones=True,
                 strip_taunt_prop_att_bones=is_base_merc,
+                add_bonemerge_bones=MERC_BONE_MERGE_FIXES.get(merc_cls) if merc_cls else None,
+                unlink_zero_flag_bones=is_3p_attach,
+                unlink_finger_bones=name.endswith("/ai_legs.mdl"),
+                allow_static_prop_1bone=is_w_model,
             )
             if patched is not orig:
                 dst = p2 / name
@@ -1920,26 +2146,28 @@ def build_all(
 
         write_mod_json(
             p2,
-            addon_name="TF2 FPS 02 - Zero-IK/Flex/Snap Models, Stock Silhouettes & Stripped VMTs",
+            addon_name="TF2 FPS 02 - Zero-IK/Flex/Snap/BoneMerge-Fixed Models, Stock Silhouettes & Stripped VMTs",
             mod_type="Skin",
             description=(
                 "Co-packaged player/workshop-anim/weapon/buildable MDLs (zero CPU flexes, zero procedural/jiggle bones, "
-                "zero player IK chains, STUDIO_SNAP + zero fadein/fadeout/ikrules/iklocks on all sequences to eliminate "
-                "MaintainSequenceTransitions, stripped taunt prop_bone* attachments, and base-shifted stock head/hat/backpack "
-                "bodygroups matching .dx90.vtx 100%) + stripped VMTs preserving spy_invis on all 223 player bodies + "
-                "$no_draw overlays/glare/ambient-smoke/BSP-clutter + $forcecheap 1 stock & BSP water VMTs."
+                "zero player IK chains, STUDIO_SNAP + zero fadein/fadeout/ikrules/iklocks on all sequences, stripped "
+                "taunt prop_bone* attachments, CBoneMergeCache 0x0007ff00-escalation fixes w/ synced pLinearBones for "
+                "Vaccinator/Thermal Thruster/Cow Mangler/Elf Sneakers/Shin Shredders/Ludmila/ai_legs, identity 1-bone "
+                "STATIC_PROP w_models, and base-shifted stock head/hat/backpack bodygroups matching .dx90.vtx 100%) + "
+                "stripped VMTs preserving spy_invis on all 223 player bodies + $no_draw overlays/glare/ambient-smoke/"
+                "BSP-clutter + $forcecheap 1 stock & BSP water VMTs."
             ),
             contents=[
                 (
                     f"{p2_mdls} MDLs (flex={p2_flex}, jiggle={p2_jiggle}, proc={p2_proc}, ik={p2_ik}, "
-                    f"snap_seqs={p2_snap}, taunt_att={p2_att}, bg_locked={p2_bg})"
+                    f"snap_seqs={p2_snap}, bone_fixes={p2_att}, bg_locked={p2_bg})"
                 ),
                 f"{p2_vmts} stripped VMTs (incl. {p2_player_vmts} player bodies keeping spy_invis, {p2_nodraw} $no_draw, {p2_bsp_water} BSP cheap water)",
             ],
         )
         print(
             f"[2/6 tf2fps_02_players_weapons_materials] {p2_mdls} MDLs "
-            f"(bg_locked={p2_bg}, ik={p2_ik}, snap={p2_snap}, proc={p2_proc}, taunt_att={p2_att}) + "
+            f"(bg_locked={p2_bg}, ik={p2_ik}, snap={p2_snap}, proc={p2_proc}, bone_fixes={p2_att}) + "
             f"{p2_vmts} VMTs ({p2_player_vmts} player bodies, {p2_nodraw} $no_draw, {p2_bsp_water} BSP water)"
         )
 
@@ -1952,10 +2180,12 @@ def build_all(
         if backup_pcf_dir is None:
             backup_pcf_dir = Path(__file__).resolve().parent.parent / "casual-pre-loader" / "backup" / "particles"
         pcfs = [n for n in all_names if n.endswith(".pcf")]
-        p3_retire = p3_persist = p3_opt = p3_overflow = p3_from_backup = 0
+        p3_retire = p3_persist = p3_opt = p3_retired_defs = p3_overflow = p3_from_backup = 0
         tot_orig = tot_new = 0
         for name in pcfs:
             base = Path(name).name.lower()
+            # Skip error.pcf & disguise.pcf (casual-pre-loader's update_materials() fair-play guard
+            # only copies `material` onto vanilla disguise.pcf, so keep Spy disguise smoke pristine).
             if base in ("disguise.pcf", "error.pcf"):
                 continue
             backup_file = backup_pcf_dir / base
@@ -1974,23 +2204,14 @@ def build_all(
                     p3_retire += 1
             else:
                 doc = _optimize_clean_comp_pcf(doc, pcf_base=base, persistent_safe=needs_persist)
-                if base == "item_fx.pcf":
+                retire_prefixes = COMBAT_PCF_RETIRE_PREFIXES.get(base)
+                if retire_prefixes:
                     for el in doc.elements:
                         if doc.type_of(el) == b"DmeParticleSystemDefinition":
                             ename = el.name.decode("ascii", "ignore").lower()
-                            if ename.startswith(("unusual_", "superrare_", "superare_", "killstreak_")):
-                                _set_attr(doc, el, b"max_particles", AT_INT, 1)
-                                _set_attr(doc, el, b"initial_particles", AT_INT, 0)
-                                _set_attr(doc, el, b"material", AT_STRING, b"vgui/white")
-                                _set_attr(doc, el, b"renderers", AT_ELEMENT_ARRAY, [])
-                                _set_attr(doc, el, b"operators", AT_ELEMENT_ARRAY, [])
-                                _set_attr(doc, el, b"initializers", AT_ELEMENT_ARRAY, [])
-                                _set_attr(doc, el, b"emitters", AT_ELEMENT_ARRAY, [])
-                                _set_attr(doc, el, b"children", AT_ELEMENT_ARRAY, [])
-                                _set_attr(doc, el, b"forces", AT_ELEMENT_ARRAY, [])
-                                _set_attr(doc, el, b"constraints", AT_ELEMENT_ARRAY, [])
-                                _set_attr(doc, el, b"bounding_box_min", AT_VECTOR3, (0.0, 0.0, 0.0))
-                                _set_attr(doc, el, b"bounding_box_max", AT_VECTOR3, (0.0, 0.0, 0.0))
+                            if ename.startswith(retire_prefixes):
+                                _zero_particle_def(doc, el)
+                                p3_retired_defs += 1
                 p3_opt += 1
             enc = encode_pcf(gc_pcf(doc))
             final_bytes = enc if len(enc) <= len(raw) else raw
@@ -2003,7 +2224,8 @@ def build_all(
             dst.write_bytes(final_bytes)
         print(
             f"[3/6 tf2fps_03_clean_comp_particles] instant-retire={p3_retire}, persist={p3_persist}, "
-            f"combat-opt={p3_opt}, from_backup={p3_from_backup}, size={tot_orig/1e6:.2f}MB->{tot_new/1e6:.2f}MB, overflows={p3_overflow}"
+            f"combat-opt={p3_opt} (retired_defs={p3_retired_defs}), from_backup={p3_from_backup}, "
+            f"size={tot_orig/1e6:.2f}MB->{tot_new/1e6:.2f}MB, overflows={p3_overflow}"
         )
 
         # -------------------------------------------------------------------
@@ -2345,65 +2567,87 @@ def build_all(
         # -------------------------------------------------------------------
         p5_stock = clean_dir(out_dir / "!00_tf2fps_stock_hud_fixes")
         (p5_stock / "info.vdf").write_text('"tf2fps_stock_hud_fixes"\n{\n\t"ui_version"\t"3"\n}\n', encoding="utf-8")
-        stock_ts_ok = stock_ns_ok = False
+        FREEZEPANEL_ITEMPANEL_BODY = (
+            '\n\t\t"ControlName"\t"CItemModelPanel"\n'
+            '\t\t"fieldName"\t\t"itempanel"\n'
+            '\t\t"xpos"\t\t\t"9999"\n'
+            '\t\t"ypos"\t\t\t"9999"\n'
+            '\t\t"zpos"\t\t\t"10"\n'
+            '\t\t"wide"\t\t\t"0"\n'
+            '\t\t"tall"\t\t\t"0"\n'
+            '\t\t"visible"\t\t"0"\n'
+            '\t\t"enabled"\t\t"0"\n'
+            '\t\t"resize_to_text"\t"0"\n'
+            '\t\t"name_only"\t\t"1"\n'
+            '\t\t"model_wide"\t"0"\n'
+            '\t\t"model_tall"\t"0"\n'
+            '\t\t"itemmodelpanel"\n'
+            '\t\t{\n'
+            '\t\t\t"fieldName"\t\t"itemmodelpanel"\n'
+            '\t\t\t"use_item_rendertarget"\t"0"\n'
+            '\t\t\t"useparentbg"\t"1"\n'
+            '\t\t\t"visible"\t\t"0"\n'
+            '\t\t\t"enabled"\t\t"0"\n'
+            '\t\t\t"wide"\t\t\t"0"\n'
+            '\t\t\t"tall"\t\t\t"0"\n'
+            '\t\t}\n'
+            '\t\t"ItemLabel"\n'
+            '\t\t{\n'
+            '\t\t\t"ControlName"\t"Label"\n'
+            '\t\t\t"fieldName"\t\t"ItemLabel"\n'
+            '\t\t\t"visible"\t\t"0"\n'
+            '\t\t\t"enabled"\t\t"0"\n'
+            '\t\t\t"wide"\t\t\t"0"\n'
+            '\t\t\t"tall"\t\t\t"0"\n'
+            '\t\t}\n\t'
+        )
+        stock_ts_ok = False
+        stock_fp_cnt = stock_pins = stock_hits = 0
         if misc.has("resource/ui/hudmatchstatus.res"):
             hms_raw = misc.read_text("resource/ui/hudmatchstatus.res")
             hms_fix = re.sub(r'("team[12]_max_expand"\s+)"\d+"', r'\g<1>"181"', hms_raw)
+            hms_fix, sh = _disable_vdf_blocks(hms_fix, ("RankUpLabel", "RankUpShadowLabel"))
+            stock_hits += sh
             if hms_fix != hms_raw:
                 (p5_stock / "resource" / "ui").mkdir(parents=True, exist_ok=True)
                 (p5_stock / "resource" / "ui" / "hudmatchstatus.res").write_text(hms_fix, encoding="utf-8")
                 stock_ts_ok = True
         if misc.has("scripts/hudlayout.res"):
             shl_raw = misc.read_text("scripts/hudlayout.res")
-            shl_pat = re.compile(r'([ \t]*HudScope\s*\{)(.*?)(\n[ \t]*\})', re.DOTALL)
-            if shl_pat.search(shl_raw):
-                noscope_anchor = (
-                    "\tNoScopeAnchor\n"
-                    "\t{\n"
-                    '\t\t"ControlName" "EditablePanel"\n'
-                    '\t\t"fieldName"   "NoScopeAnchor"\n'
-                    '\t\t"xpos"        "9999"\n'
-                    '\t\t"ypos"        "9999"\n'
-                    '\t\t"wide"        "1"\n'
-                    '\t\t"tall"        "1"\n'
-                    '\t\t"visible"     "1"\n'
-                    '\t\t"enabled"     "1"\n'
-                    "\t}\n\n"
-                )
-                shl_fix = shl_pat.sub(
-                    lambda m: (
-                        noscope_anchor
-                        + m.group(1)
-                        + m.group(2)
-                        + '\n\t\t"pin_to_sibling" "NoScopeAnchor"'
-                        + '\n\t\t"pin_corner_to_sibling" "PIN_TOPLEFT"'
-                        + '\n\t\t"pin_to_sibling_corner" "PIN_TOPLEFT"'
-                        + m.group(3)
-                    ),
-                    shl_raw,
-                    count=1,
-                )
+            shl_fix, stock_pins = _pin_hudlayout_offscreen(shl_raw, ("HudWeaponSelection", "HudScope"))
+            if stock_pins > 0:
                 (p5_stock / "scripts").mkdir(parents=True, exist_ok=True)
                 (p5_stock / "scripts" / "hudlayout.res").write_text(shl_fix, encoding="utf-8")
-                stock_ns_ok = True
+        for ip_res in ("resource/ui/freezepanel_basic.res", "resource/ui/spectator.res", "resource/ui/spectatortournament.res"):
+            if misc.has(ip_res):
+                ip_raw = misc.read_text(ip_res)
+                ip_fix, ok = _override_vdf_block(ip_raw, "itempanel", FREEZEPANEL_ITEMPANEL_BODY)
+                if ok:
+                    dst = p5_stock / ip_res
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_text(ip_fix, encoding="utf-8")
+                    stock_fp_cnt += 1
         write_mod_json(
             p5_stock,
-            addon_name="TF2 FPS 05a - Stock Valve HUD 1440p Zero-Hitch TeamStatus + Zero-Refract No-Scope",
+            addon_name="TF2 FPS 05a - Stock Valve HUD Zero-Hitch TeamStatus + No-Scope + FastSwitch/ItemPanel Trim",
             mod_type="Hud",
             description=(
                 "Standalone non-destructive VGUI2 override for Stock Valve HUD (works even on sv_pure 2!). "
-                "Changes team1_max_expand & team2_max_expand from 133 -> 181 (keeping stock 6v6_gap=4, 12v12_gap=1) "
-                "to eliminate 1440p CTFTeamStatus::PerformLayout() rounding hitches on 9/10/11/14/15-player teams "
-                "(tf_teamstatus.cpp:435-458, Scheme.cpp:1121-1137), and removes Sniper scope overlay + UpdateRefractTexture() "
-                "via pin_to_sibling (preserving HudScopeCharge)."
+                "Changes team1_max_expand & team2_max_expand from 133 -> 181 to eliminate 1440p CTFTeamStatus hitches, "
+                "pins HudScope (zero-refract Sniper No-Scope keeping HudScopeCharge) & HudWeaponSelection (assumes "
+                "hud_fastswitch 1; Engy PDA & Spy Disguise menus unaffected) off-screen, clamps FreezePanel & Spectator "
+                "itempanel cards to 0x0 (eliminating 300-400us VGUI spikes while preserving F-key inspect), and "
+                "disables invisible alpha=0 RankUp* labels painted every frame."
             ),
             contents=[
                 f"Stock Valve HUD 1440p CTFTeamStatus fix (133 -> 181, patched={stock_ts_ok})",
-                f"Zero-Refract Sniper No-Scope (pin_to_sibling -> off-screen anchor, patched={stock_ns_ok})",
+                f"Off-screen pin_to_sibling (HudScope + HudWeaponSelection, pinned={stock_pins})",
+                f"0x0 FreezePanel/Spectator itempanel fix ({stock_fp_cnt} files) + {stock_hits} invisible RankUp* labels disabled",
             ],
         )
         print(
-            f"[5a/6 !00_tf2fps_stock_hud_fixes] teamstatus_1440p_fix={stock_ts_ok} + no-scope={stock_ns_ok}"
+            f"[5a/6 !00_tf2fps_stock_hud_fixes] teamstatus_1440p_fix={stock_ts_ok}, offscreen_pins={stock_pins}, "
+            f"itempanel_0x0={stock_fp_cnt}, disabled={stock_hits}"
         )
 
         # -------------------------------------------------------------------
@@ -2439,16 +2683,31 @@ def build_all(
 
         technohud = tf_dir / "custom" / "technohud"
         hud_hits = 0
-        noscope_patched = False
+        th_pins = 0
+        th_fp_cnt = 0
         teamstatus_fixed = False
         if technohud.is_dir():
             rdir = p5 / "resource" / "ui"
             rdir.mkdir(parents=True, exist_ok=True)
             patches = [
-                ("hudmatchstatus_base.res", ("FrontParticlePanel", "RoundSignModel", "MatchDoors", "CountdownLabelShadow")),
+                ("hudmatchstatus_base.res", (
+                    "FrontParticlePanel", "RoundSignModel", "MatchDoors",
+                    "CountdownLabelShadow", "RankUpLabel", "RankUpShadowLabel",
+                )),
                 ("hudplayerclass_base.res", ("ClassModelPanel", "PlayerStatusClassImageBG", "classmodelpanelBG")),
                 ("hudammoweapons.res", ("AmmoInClipShadow", "AmmoInReserveShadow", "AmmoNoClipShadow")),
                 ("hudplayerhealth_base.res", ("PlayerStatusHealthValue_Shadow", "PlayerStatusMaxHealthValue_Shadow")),
+                ("huddemomanpipes.res", ("NumPipesLabelDropshadow",)),
+                ("targetid_base.res", ("TargetNameLabelShadow",)),
+                ("freezepanelkillerhealth.res", ("PlayerStatusHealthValue_Shadow",)),
+                ("spectatorguihealth_base.res", ("PlayerStatusHealthValue_Shadow",)),
+                ("spectatortournamentguihealth.res", ("PlayerStatusHealthValue_Shadow",)),
+                ("huditemeffectmeter_demoman_base.res", ("ItemEffectMeterCountShadow",)),
+                ("huditemeffectmeter_killstreak_base.res", ("ItemEffectMeterIconShadow", "ItemEffectMeterCountShadow")),
+                ("customizations/killstreak/huditemeffectmeter_killstreak_top_right.res", (
+                    "ItemEffectMeterIconShadow", "ItemEffectMeterCountShadow",
+                )),
+                ("customizations/crosshair/hitmarker_base.res", ("HitMarker",)),
             ]
             for fname, blocks in patches:
                 src = technohud / "resource" / "ui" / fname
@@ -2468,72 +2727,75 @@ def build_all(
                         if patched2 != patched:
                             patched = patched2
                             teamstatus_fixed = True
-                    (rdir / fname).write_text(patched, encoding="utf-8")
+                    dst = rdir / fname
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_text(patched, encoding="utf-8")
                     hud_hits += n
 
-            # Zero-Refract Sniper No-Scope Overlay (pure .res, works even on sv_pure 2!):
-            # Pin HudScope to an off-screen EditablePanel sibling at (9999, 9999).
-            # Panel::PerformApplySchemeSettings() re-runs UpdateSiblingPin() right AFTER
-            # CHudScope::ApplySchemeSettings() resets bounds -> VPanel::Solve() moves HudScope
-            # off-screen -> Panel::PaintTraverse() clips it out (repaint=false), skipping BOTH
-            # the black scope circle/16:9 sidebars AND CHudScope::Paint()'s per-frame 1440p
-            # UpdateRefractTexture() copy! HudScopeCharge stays 100% intact.
+            # Clamp FreezePanel & Spectator itempanel cards to 0x0 while preserving F-key hudinspectpanel.res!
+            for th_ip_name in ("freezepanel_basic.res", "spectatortournament.res"):
+                src_ip = technohud / "resource" / "ui" / th_ip_name
+                if src_ip.is_file():
+                    base_lines = [
+                        ln.rstrip() for ln in src_ip.read_text(encoding="utf-8", errors="replace").splitlines()
+                        if ln.strip().lower().startswith("#base")
+                    ]
+                    override_txt = (
+                        "\n".join(base_lines)
+                        + f'\n\n"resource/ui/{th_ip_name}"\n{{\n\t"itempanel"\n\t{{'
+                        + FREEZEPANEL_ITEMPANEL_BODY
+                        + '}\n}\n'
+                    )
+                    (rdir / th_ip_name).write_text(override_txt, encoding="utf-8")
+                    th_fp_cnt += 1
+            spec_src = technohud / "resource" / "ui" / "spectator.res"
+            if spec_src.is_file():
+                spec_txt = spec_src.read_text(encoding="utf-8", errors="replace")
+                last_rbrace = spec_txt.rfind("}")
+                if last_rbrace > 0:
+                    spec_new = (
+                        spec_txt[:last_rbrace].rstrip()
+                        + '\n\t"itempanel"\n\t{'
+                        + FREEZEPANEL_ITEMPANEL_BODY
+                        + '}\n}\n'
+                    )
+                    (rdir / "spectator.res").write_text(spec_new, encoding="utf-8")
+                    th_fp_cnt += 1
+
+            # Zero-Refract Sniper No-Scope + Off-Screen FastSwitch HudWeaponSelection (pure .res, works on sv_pure 2!):
+            # Pin both HudWeaponSelection and HudScope to an off-screen EditablePanel sibling at (9999, 9999).
+            # Panel::PerformApplySchemeSettings() re-runs UpdateSiblingPin() right AFTER ApplySchemeSettings()
+            # calls SetBounds(0, 0, screenWide, screenTall) -> VPanel::Solve() clips them & all children out!
             hl_src = technohud / "scripts" / "hudlayout_base.res"
             if hl_src.is_file():
                 hl_txt = hl_src.read_text(encoding="utf-8", errors="replace")
-                hl_pat = re.compile(r'([ \t]*HudScope\s*\{)(.*?)(\n[ \t]*\})', re.DOTALL)
-                if hl_pat.search(hl_txt):
-                    noscope_block = (
-                        "\tNoScopeAnchor\n"
-                        "\t{\n"
-                        '\t\t"ControlName" "EditablePanel"\n'
-                        '\t\t"fieldName"   "NoScopeAnchor"\n'
-                        '\t\t"xpos"        "9999"\n'
-                        '\t\t"ypos"        "9999"\n'
-                        '\t\t"wide"        "1"\n'
-                        '\t\t"tall"        "1"\n'
-                        '\t\t"visible"     "1"\n'
-                        '\t\t"enabled"     "1"\n'
-                        "\t}\n\n"
-                    )
-                    hl_new = hl_pat.sub(
-                        lambda m: (
-                            noscope_block
-                            + m.group(1)
-                            + m.group(2)
-                            + '\n\t\t"pin_to_sibling" "NoScopeAnchor"'
-                            + '\n\t\t"pin_corner_to_sibling" "PIN_TOPLEFT"'
-                            + '\n\t\t"pin_to_sibling_corner" "PIN_TOPLEFT"'
-                            + m.group(3)
-                        ),
-                        hl_txt,
-                        count=1,
-                    )
+                hl_new, th_pins = _pin_hudlayout_offscreen(hl_txt, ("HudWeaponSelection", "HudScope"))
+                if th_pins > 0:
                     (sdir / "hudlayout_base.res").write_text(hl_new, encoding="utf-8")
-                    noscope_patched = True
 
         write_mod_json(
             p5,
-            addon_name="TF2 FPS 05 - Lean technohud Overlay + No-Scope + Zero-Hitch TeamStatus",
+            addon_name="TF2 FPS 05 - Lean technohud Overlay + No-Scope + Zero-Hitch TeamStatus + VGUI Trim",
             mod_type="Hud",
             description=(
                 "Non-destructive overlay for technohud (loads ahead of technohud via `!00_` prefix). "
                 "Fixes the 1440p CTFTeamStatus::PerformLayout() proportional-rounding hitch (181/4/1 geometry -> 0 "
-                "mismatches for 1v1..15v15, eliminating ~1,376-call ApplySchemeSettings / 14ms frame spikes), removes "
-                "the Sniper scope overlay + 16:9 black bars & per-frame UpdateRefractTexture() copy via zero-refract "
-                "pin_to_sibling (preserving HudScopeCharge), and strips looping pulse animations, hidden 3D/particle "
-                "HUD panels, and duplicate text drop-shadows."
+                "mismatches for 1v1..15v15), pins HudScope (zero-refract Sniper No-Scope keeping HudScopeCharge) and "
+                "HudWeaponSelection (assumes hud_fastswitch 1; Engy PDA & Spy Disguise menus untouched) off-screen, "
+                "clamps FreezePanel's killer itempanel to 0x0 (eliminating 300-400us death-cam VGUI spikes while "
+                "preserving F-key inspect), disables invisible alpha=0 HitMarker & RankUp* labels, and strips looping "
+                "pulse animations plus all heavy/duplicate text drop-shadows."
             ),
             contents=[
                 f"Zero-Hitch 1440p CTFTeamStatus geometry fix (patched={teamstatus_fixed}, max_expand=181, gaps=4/1)",
-                "Zero-Refract Sniper No-Scope (pin_to_sibling -> off-screen anchor, keeps HudScopeCharge)",
-                "Stripped HUD animations",
-                f"{hud_hits} heavy/duplicate technohud subpanels disabled",
+                f"Off-screen pin_to_sibling (HudScope + HudWeaponSelection, pinned={th_pins})",
+                f"0x0 FreezePanel/Spectator itempanel fix ({th_fp_cnt} files) + stripped HUD animations",
+                f"{hud_hits} heavy/invisible/duplicate technohud subpanels disabled",
             ],
         )
         print(
-            f"[5/6 !00_tf2fps_lean_technohud] teamstatus_1440p_fix={teamstatus_fixed} + no-scope={noscope_patched} + "
-            f"stripped animations + {hud_hits} subpanels disabled"
+            f"[5/6 !00_tf2fps_lean_technohud] teamstatus_1440p_fix={teamstatus_fixed}, offscreen_pins={th_pins}, "
+            f"itempanel_0x0={th_fp_cnt}, stripped animations + {hud_hits} subpanels disabled"
         )
 
         # -------------------------------------------------------------------
@@ -2815,17 +3077,17 @@ def build_all(
         )
 
         # -------------------------------------------------------------------
-        # Config snippet: autoexec_fps_overrides.cfg (Zero-Config-Dump Stack v11!)
+        # Config snippet: autoexec_fps_overrides.cfg (Zero-Config-Dump Stack v12!)
         # -------------------------------------------------------------------
         cfg_text = (
-            "// TF2 Casual Daily-Driver Stack v11 — Audited Low-Latency Overrides\n"
+            "// TF2 Casual Daily-Driver Stack v12 — Audited Low-Latency Overrides\n"
             "// Append to: tf/cfg/overrides/autoexec.cfg (assumes mastercomfig `low` or `destitute` preset!)\n"
             "// Keeps mat_forcehardwaresync 1 (materialsystem/cmaterialsystem.cpp:3490 — min input-to-photon latency).\n"
             "//\n"
             "// ZERO CONFIG-DUMP POLICY: Every line below is a verified delta beyond vanilla mastercomfig 9.100.1 `low`,\n"
-            "// audited against 2020 tf2_src and measured in isolation with tf2bench. All 64 cvars already set identically\n"
-            "// by mastercomfig `low`, plus 4 dead r_flashlight* cvars, 3 inverted cvars, 1 Xbox-360-only cvar, and\n"
-            "// sv_cheats-clamped `r_lod 6` were removed (see OPTIMIZATIONS.md Section 9 & 10).\n"
+            "// audited against Source SDK / tf2_src and measured in isolation with tf2bench. All 64 cvars already set\n"
+            "// identically by mastercomfig `low`, plus 4 dead r_flashlight* cvars, 3 inverted cvars, 1 Xbox-360-only\n"
+            "// cvar, and sv_cheats-clamped `r_lod 6` were removed (see OPTIMIZATIONS.md Section 9 & 10).\n"
             "\n"
             "// --- Verified CPU / Frame-Time Wins Beyond Vanilla mastercomfig `low` ---\n"
             "// Kills CShadowMgr::RenderShadows (-0.031 ms/f, halving DrawWorld) vs mc low's shadows=low (+18.9 FPS / +3.5% on sbmrk24)\n"
@@ -2871,6 +3133,15 @@ def build_all(
             "hud_achievement_count 0\n"
             "hud_achievement_count_engineer 0\n"
             "\n"
+            "// --- Optional Extra VGUI CPU Savings (Gameplay / Social Trade-Offs — Commented by Default) ---\n"
+            "// HudChat/HudChatHistory is the #1 remaining HUD panel (9.0-10.2 us/f, RichText::Paint runs every frame\n"
+            "// even after chat fades). Uncomment both lines if you play with text chat off:\n"
+            "// hud_saytext_time 0\n"
+            "// cl_enable_text_chat 0\n"
+            "// HudSpectatorExtras paints every frame even while alive (2.2-3.0 us/f). Uncomment if you don't need\n"
+            "// respawn/spectator teammate X-ray nameplates (tf_hud_spectator_extras.cpp):\n"
+            "// tf_spec_xray_disable 1\n"
+            "\n"
             "// --- Model LOD Choice (l_studio.cpp:2308-2353 & 4772-4775) ---\n"
             "// Default in mastercomfig `low` is `r_rootlod 2; r_lod -1`, which lets ComputeLOD drop distant mercs to LOD 3-6\n"
             "// (+8.9 FPS higher 0.1% low on Full Stack v11). Note: `r_lod 6` is clamped back to `2` on sv_cheats 0!\n"
@@ -2897,7 +3168,7 @@ def build_all(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build TF2 Casual Daily-Driver Stack v11 packages for casual-pre-loader.")
+    parser = argparse.ArgumentParser(description="Build TF2 Casual Daily-Driver Stack v12 packages for casual-pre-loader.")
     parser.add_argument("--tf-dir", type=Path, default=None, help="Path to TF2 tf/ directory (auto-detected if omitted)")
     parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "dist", help="Output directory")
     parser.add_argument(
