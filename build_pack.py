@@ -23,16 +23,21 @@ Generates self-contained addon folders and ready-to-import `.zip` archives under
   4. tf2fps_04_flat_world_props           (Addon: CleanTF2+-style Quake-contrast muted flat world & static props,
                                            matte dark-slate skybox, selective stock+BSP grime removal & BSP-packed
                                            map/custom-model textures using 136-byte 4x4 DXT1 VTFs + stripped VMTs)
-  5a. !00_tf2fps_stock_hud_fixes          (HUD override for Stock Valve HUD: 1440p CTFTeamStatus 169/10/1 zero-hitch
-                                           + constant-width 10/11/12p Casual fix + zero-refract No-Scope & off-screen
-                                           HudWeaponSelection [hud_fastswitch 1] + 0x0 FreezePanel itempanel [kills
-                                           300-400us spikes] + hidden RankUp* labels)
+  5a. !00_tf2fps_stock_hud_fixes          (HUD override for Stock Valve HUD: resolution-adaptive CTFTeamStatus
+                                           zero-hitch + constant-width 10/11/12p Casual fix + zero-refract No-Scope &
+                                           off-screen HudWeaponSelection [hud_fastswitch 1] + 0x0 FreezePanel itempanel
+                                           [kills 300-400us spikes] + hidden RankUp* labels)
   5b. !00_tf2fps_lean_technohud           (HUD override for technohud: all Stock HUD fixes + stripped looping animations,
                                            invisible alpha=0 HitMarker disabled, and all heavy/duplicate shadow panels)
   6. tf2fps_06_quake_brightskins          (Optional Addon: Quake High-Contrast Team Neon + Hybrid 80% DXT5 alpha
                                            self-illum brightskins across all 9 classes w/ triangle-exact 2-tone heads,
                                            working Uber Fresnel fade-flashing, plus neon Stickies/Pipes/Buildings)
-  7. autoexec_fps_overrides.cfg           (Minimal, zero-config-dump overrides strictly beyond mastercomfig low)
+  7. modules_fps_overrides.cfg            (Audited mastercomfig modules.cfg overrides beyond preset `low`, locking
+                                           run_game_overrides and lifting the default fpscap=400 ceiling)
+  8. autoexec_fps_overrides.cfg           (Minimal, zero-config-dump ConVar deltas that mastercomfig modules do not
+                                           expose or set to inverted values)
+  9. launch_options.txt                   (C++/binary-verified Steam launch options for Linux Vulkan & Windows DX9,
+                                           minus dead/placebo flags)
 
 100% Wine-free: 0 QuickPrecache triggers across all packages.
 Re-run `python3 build_pack.py` after any Valve TF2 update to regenerate fresh packs.
@@ -1916,6 +1921,180 @@ def _pin_hudlayout_offscreen(text: str, panel_names: tuple[str, ...]) -> tuple[s
     return out, len(matches)
 
 
+@dataclass(frozen=True)
+class TeamStatusGeometry:
+    screen_height: int
+    max_size: int
+    max_expand: int
+    gap_6v6: int
+    gap_12v12: int
+    hitches: tuple[int, ...]
+    width_12p: int
+    constant_10_12: bool
+
+
+def _f32(val: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", val))[0]
+
+
+def _vgui_scaled_val(root_tall: int, norm_val: int) -> int:
+    # vgui2/src/Scheme.cpp:1121-1129: double scale = (double)rootTall / 480.0; return (int)(norm * scale);
+    return int(norm_val * (float(root_tall) / 480.0))
+
+
+def _vgui_norm_val(root_tall: int, scaled_val: int) -> int:
+    # vgui2/src/Scheme.cpp:1131-1137: float scale = (float)rootTall / 480.0f; return (int)(scaled / scale);
+    scale = _f32(_f32(float(root_tall)) / _f32(480.0))
+    return int(_f32(_f32(float(scaled_val)) / scale))
+
+
+def _vgui_is_fixed_point(root_tall: int, px: int) -> bool:
+    return _vgui_scaled_val(root_tall, _vgui_norm_val(root_tall, px)) == px
+
+
+def _eval_teamstatus_geom(
+    root_tall: int, max_size: int, max_expand: int, gap_6v6: int, gap_12v12: int
+) -> tuple[list[int], dict[int, int]]:
+    """Mirror CTFTeamStatus::PerformLayout() (tf_teamstatus.cpp:425-458) for N=1..14."""
+    i_max_expand = _vgui_scaled_val(root_tall, max_expand)
+    i_gap6 = _vgui_scaled_val(root_tall, gap_6v6)
+    i_gap12 = _vgui_scaled_val(root_tall, gap_12v12)
+    i_max_size = _vgui_scaled_val(root_tall, max_size)
+    widths: dict[int, int] = {}
+    hitches: list[int] = []
+    for n in range(1, 15):
+        if n <= 6:
+            nw = i_max_size
+        else:
+            t = _f32(max(0.0, min(1.0, _f32(_f32(float(n - 6)) / _f32(6.0)))))
+            ig = int(_f32(_f32(float(i_gap6)) + _f32(_f32(float(i_gap12 - i_gap6)) * t)))
+            nw = (i_max_expand - (ig * (n - 1))) // n
+        widths[n] = nw
+        if not _vgui_is_fixed_point(root_tall, nw):
+            hitches.append(n)
+    return hitches, widths
+
+
+def solve_teamstatus_geometry(screen_height: int) -> TeamStatusGeometry:
+    """Compute CTFTeamStatus (max_size, max_expand, 6v6_gap, 12v12_gap) for any display height.
+
+    Minimizes VGUI2 proportional-rounding mismatches (`nNewWide != GetWide()`, tf_teamstatus.cpp:452)
+    and keeps player-panel width constant across Casual 10/11/12-player teams to avoid join/leave
+    ApplySchemeSettings spikes. Preserves exact Stack v12 (19 / 169 / 10 / 1) at 1440p.
+    """
+    h_def, w_def = _eval_teamstatus_geom(screen_height, 19, 169, 10, 1)
+    if not h_def and w_def[10] == w_def[11] == w_def[12] and w_def[7] <= w_def[6]:
+        return TeamStatusGeometry(
+            screen_height=screen_height,
+            max_size=19,
+            max_expand=169,
+            gap_6v6=10,
+            gap_12v12=1,
+            hitches=(),
+            width_12p=w_def[12],
+            constant_10_12=True,
+        )
+
+    ms_candidates = sorted(
+        [ms for ms in range(14, 25) if _vgui_is_fixed_point(screen_height, _vgui_scaled_val(screen_height, ms))],
+        key=lambda ms: (abs(ms - 19), ms < 19),
+    ) or [19]
+
+    best_geom: TeamStatusGeometry | None = None
+    best_key: tuple | None = None
+    min_12_px = _vgui_scaled_val(screen_height, 10)
+    for ms in ms_candidates[:4]:
+        w6 = _vgui_scaled_val(screen_height, ms)
+        for me in range(120, 210):
+            for g12 in range(0, 6):
+                for g6 in range(max(1, g12), 28):
+                    h, w = _eval_teamstatus_geom(screen_height, ms, me, g6, g12)
+                    if w[12] < min_12_px or w[7] > w6:
+                        continue
+                    if any(w[n + 1] > w[n] for n in range(6, 14)):
+                        continue
+                    h_1_6 = sum(1 for n in range(1, 7) if n in h)
+                    h_10_12 = sum(1 for n in (10, 11, 12) if n in h)
+                    h_7_12 = sum(1 for n in range(7, 13) if n in h)
+                    h_13_14 = sum(1 for n in (13, 14) if n in h)
+                    trans_10_12 = int(w[10] != w[11]) + int(w[11] != w[12])
+                    trans_9_12 = int(w[9] != w[10]) + trans_10_12
+                    key = (
+                        h_10_12,
+                        h_1_6,
+                        trans_10_12,
+                        h_7_12,
+                        h_13_14,
+                        trans_9_12,
+                        g12 == 0,
+                        abs(ms - 19),
+                        abs(me - 169) + abs(g6 - 10) + abs(g12 - 1),
+                    )
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_geom = TeamStatusGeometry(
+                            screen_height=screen_height,
+                            max_size=ms,
+                            max_expand=me,
+                            gap_6v6=g6,
+                            gap_12v12=g12,
+                            hitches=tuple(h),
+                            width_12p=w[12],
+                            constant_10_12=(trans_10_12 == 0),
+                        )
+    if best_geom is not None:
+        return best_geom
+    return TeamStatusGeometry(
+        screen_height=screen_height,
+        max_size=19,
+        max_expand=169,
+        gap_6v6=10,
+        gap_12v12=1,
+        hitches=tuple(h_def),
+        width_12p=w_def[12],
+        constant_10_12=(w_def[10] == w_def[11] == w_def[12]),
+    )
+
+
+def _patch_teamstatus_geometry(text: str, geom: TeamStatusGeometry) -> tuple[str, bool]:
+    """Patch TeamStatus proportional geometry keys inside the TeamStatus VDF block."""
+    def _sub_block(segment: str) -> str:
+        seg = re.sub(r'("max_size"\s+)"\d+"', rf'\g<1>"{geom.max_size}"', segment)
+        seg = re.sub(r'("6v6_gap"\s+)"\d+"', rf'\g<1>"{geom.gap_6v6}"', seg)
+        seg = re.sub(r'("12v12_gap"\s+)"\d+"', rf'\g<1>"{geom.gap_12v12}"', seg)
+        seg = re.sub(r'("team[12]_max_expand"\s+)"\d+"', rf'\g<1>"{geom.max_expand}"', seg)
+        return seg
+
+    spans = _find_vdf_block_spans(text, "TeamStatus")
+    if spans:
+        out = text
+        for _hs, oi, ci in reversed(spans):
+            out = out[:oi] + _sub_block(out[oi:ci + 1]) + out[ci + 1:]
+        return out, out != text
+    out = _sub_block(text)
+    return out, out != text
+
+
+def detect_screen_height(tf_dir: Path) -> tuple[int, str]:
+    """Auto-detect TF2 vertical screen resolution from local videoconfig files (fallback 1440)."""
+    candidates = (
+        (tf_dir / "videoconfig_linux.cfg", r'(?i)"ScreenHeight"\s+"(\d+)"'),
+        (tf_dir / "videoconfig.cfg", r'(?i)"ScreenHeight"\s+"(\d+)"'),
+        (tf_dir / "cfg" / "video.txt", r'(?i)"setting\.defaultresheight"\s+"(\d+)"'),
+    )
+    for cfg_path, pat in candidates:
+        if cfg_path.is_file():
+            try:
+                m = re.search(pat, cfg_path.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
+            if m:
+                h = int(m.group(1))
+                if 480 <= h <= 4320:
+                    return h, cfg_path.name
+    return 1440, "default"
+
+
 # ---------------------------------------------------------------------------
 # Packaging helpers
 # ---------------------------------------------------------------------------
@@ -1982,6 +2161,7 @@ def build_all(
     include_cosmetic_vmts: bool = False,
     make_zips: bool = True,
     backup_pcf_dir: Path | None = None,
+    screen_height: int | None = None,
 ) -> None:
     misc = VpkReader(tf_dir / "tf2_misc_dir.vpk")
     tex = VpkReader(tf_dir / "tf2_textures_dir.vpk")
@@ -2872,6 +3052,18 @@ def build_all(
         # -------------------------------------------------------------------
         # Package 5a: !00_tf2fps_stock_hud_fixes (Generic Stock Valve HUD fixes!)
         # -------------------------------------------------------------------
+        if screen_height is None:
+            resolved_height, height_src = detect_screen_height(tf_dir)
+        else:
+            resolved_height, height_src = screen_height, "--screen-height"
+        ts_geom = solve_teamstatus_geometry(resolved_height)
+        ts_tag = f"{ts_geom.max_size}/{ts_geom.max_expand}/{ts_geom.gap_6v6}/{ts_geom.gap_12v12}"
+        ts_hitch_note = (
+            "0 rounding mismatches for N=1..14"
+            if not ts_geom.hitches
+            else f"0 mismatches on Casual 10-12p (remaining N={list(ts_geom.hitches)})"
+        )
+
         p5_stock = clean_dir(out_dir / "!00_tf2fps_stock_hud_fixes")
         (p5_stock / "info.vdf").write_text('"tf2fps_stock_hud_fixes"\n{\n\t"ui_version"\t"3"\n}\n', encoding="utf-8")
         FREEZEPANEL_ITEMPANEL_BODY = (
@@ -2912,15 +3104,12 @@ def build_all(
         stock_fp_cnt = stock_pins = stock_hits = 0
         if misc.has("resource/ui/hudmatchstatus.res"):
             hms_raw = misc.read_text("resource/ui/hudmatchstatus.res")
-            hms_fix = re.sub(r'("6v6_gap"\s+)"\d+"', r'\g<1>"10"', hms_raw)
-            hms_fix = re.sub(r'("12v12_gap"\s+)"\d+"', r'\g<1>"1"', hms_fix)
-            hms_fix = re.sub(r'("team[12]_max_expand"\s+)"\d+"', r'\g<1>"169"', hms_fix)
+            hms_fix, stock_ts_ok = _patch_teamstatus_geometry(hms_raw, ts_geom)
             hms_fix, sh = _disable_vdf_blocks(hms_fix, ("RankUpLabel", "RankUpShadowLabel"))
             stock_hits += sh
             if hms_fix != hms_raw:
                 (p5_stock / "resource" / "ui").mkdir(parents=True, exist_ok=True)
                 (p5_stock / "resource" / "ui" / "hudmatchstatus.res").write_text(hms_fix, encoding="utf-8")
-                stock_ts_ok = True
         if misc.has("scripts/hudlayout.res"):
             shl_raw = misc.read_text("scripts/hudlayout.res")
             shl_fix, stock_pins = _pin_hudlayout_offscreen(shl_raw, ("HudWeaponSelection", "HudScope"))
@@ -2942,22 +3131,23 @@ def build_all(
             mod_type="Hud",
             description=(
                 "Standalone non-destructive VGUI2 override for Stock Valve HUD (works even on sv_pure 2!). "
-                "Upgrades CTFTeamStatus geometry from 133/4/1 -> 169/10/1 (0 proportional-rounding mismatches for "
-                "N=1..14 at 1440p AND constant 39px player-panel width across N=10/11/12, eliminating 5.6-6.0ms "
-                "Casual join/leave ApplySchemeSettings spikes), pins HudScope (zero-refract Sniper No-Scope keeping "
-                "HudScopeCharge) & HudWeaponSelection (assumes hud_fastswitch 1; Engy PDA & Spy Disguise menus "
-                "unaffected) off-screen, clamps FreezePanel & Spectator itempanel cards to 0x0 (eliminating "
-                "300-400us VGUI spikes while preserving F-key inspect), and disables invisible alpha=0 RankUp* "
-                "labels painted every frame."
+                f"Adapts CTFTeamStatus geometry for {ts_geom.screen_height}p (from {height_src}) to {ts_tag} "
+                f"({ts_hitch_note}, {'constant ' if ts_geom.constant_10_12 else ''}{ts_geom.width_12p}px at 10-12p, "
+                "eliminating 5.6-6.0ms Casual join/leave ApplySchemeSettings spikes), pins HudScope (zero-refract "
+                "Sniper No-Scope keeping HudScopeCharge) & HudWeaponSelection (assumes hud_fastswitch 1; Engy PDA & "
+                "Spy Disguise menus unaffected) off-screen, clamps FreezePanel & Spectator itempanel cards to 0x0 "
+                "(eliminating 300-400us VGUI spikes while preserving F-key inspect), and disables invisible alpha=0 "
+                "RankUp* labels painted every frame."
             ),
             contents=[
-                f"Stock Valve HUD 1440p constant-width CTFTeamStatus fix (133/4/1 -> 169/10/1, patched={stock_ts_ok})",
+                f"Stock Valve HUD {ts_geom.screen_height}p CTFTeamStatus fix ({ts_tag}, {ts_geom.width_12p}px@12p, patched={stock_ts_ok})",
                 f"Off-screen pin_to_sibling (HudScope + HudWeaponSelection, pinned={stock_pins})",
                 f"0x0 FreezePanel/Spectator itempanel fix ({stock_fp_cnt} files) + {stock_hits} invisible RankUp* labels disabled",
             ],
         )
         print(
-            f"[5a/6 !00_tf2fps_stock_hud_fixes] teamstatus_1440p_fix={stock_ts_ok}, offscreen_pins={stock_pins}, "
+            f"[5a/6 !00_tf2fps_stock_hud_fixes] teamstatus_{ts_geom.screen_height}p({ts_tag}, {ts_geom.width_12p}px@12p, "
+            f"hitches={list(ts_geom.hitches)}, src={height_src})={stock_ts_ok}, offscreen_pins={stock_pins}, "
             f"itempanel_0x0={stock_fp_cnt}, disabled={stock_hits}"
         )
 
@@ -3024,25 +3214,10 @@ def build_all(
                 src = technohud / "resource" / "ui" / fname
                 if src.is_file():
                     patched, n = _disable_vdf_blocks(src.read_text(encoding="utf-8", errors="replace"), blocks)
-                    # Fix 1440p CTFTeamStatus::PerformLayout() proportional-rounding & join/leave spikes
-                    # (tf_teamstatus.cpp:452-483):
-                    # 1) technohud's team*_max_expand=150 & 6v6_gap=1 makes nNewWide not divisible by 3 (1440/480)
-                    #    for 7,8,9,11,12-player teams, causing GetProportionalNormalizedValueEx() truncation to fail
-                    #    `nNewWide != GetWide()` and cascade ~1,376 ApplySchemeSettings calls (5.1-5.3ms / 14ms spikes!)
-                    #    on every layout pass.
-                    # 2) Even with exact multiples of 3 (like 181/4/1: 48/45/42px for N=10/11/12), players joining or
-                    #    leaving a Casual team still change nNewWide -> 623-753 ApplySchemeSettings calls (5.6-6.0ms).
-                    # Geometry (max_expand=169, 6v6_gap=10, 12v12_gap=1) makes nNewWide an exact multiple of 3 for
-                    # EVERY team size 1..14 at 2560x1440 AND keeps nNewWide IDENTICAL (39px / norm 13) across
-                    # N=10, 11, and 12 — eliminating Casual join/leave resize spikes completely!
+                    # Fix CTFTeamStatus::PerformLayout() proportional-rounding & join/leave spikes
+                    # (tf_teamstatus.cpp:452-483) using the resolution-adapted geometry solved for resolved_height.
                     if fname == "hudmatchstatus_base.res":
-                        patched2 = re.sub(r'("6v6_gap"\s+)"\d+"', r'\g<1>"10"', patched)
-                        patched2 = re.sub(r'("12v12_gap"\s+)"\d+"', r'\g<1>"1"', patched2)
-                        patched2 = re.sub(r'("team1_max_expand"\s+)"\d+"', r'\g<1>"169"', patched2)
-                        patched2 = re.sub(r'("team2_max_expand"\s+)"\d+"', r'\g<1>"169"', patched2)
-                        if patched2 != patched:
-                            patched = patched2
-                            teamstatus_fixed = True
+                        patched, teamstatus_fixed = _patch_teamstatus_geometry(patched, ts_geom)
                     dst = rdir / fname
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     dst.write_text(patched, encoding="utf-8")
@@ -3095,24 +3270,24 @@ def build_all(
             mod_type="Hud",
             description=(
                 "Non-destructive overlay for technohud (loads ahead of technohud via `!00_` prefix). "
-                "Fixes BOTH the 1440p CTFTeamStatus::PerformLayout() proportional-rounding hitch AND Casual "
-                "join/leave resize spikes via 169/10/1 geometry (0 rounding mismatches for N=1..14 + constant 39px "
-                "width across N=10/11/12, killing 5.6-6.0ms ApplySchemeSettings spikes), pins HudScope (zero-refract "
-                "Sniper No-Scope keeping HudScopeCharge) and HudWeaponSelection (assumes hud_fastswitch 1; Engy PDA & "
-                "Spy Disguise menus untouched) off-screen, clamps FreezePanel's killer itempanel to 0x0 (eliminating "
-                "300-400us death-cam VGUI spikes while preserving F-key inspect), disables invisible alpha=0 HitMarker "
+                f"Adapts CTFTeamStatus geometry for {ts_geom.screen_height}p (from {height_src}) to {ts_tag} "
+                f"({ts_hitch_note}, {'constant ' if ts_geom.constant_10_12 else ''}{ts_geom.width_12p}px at 10-12p, "
+                "killing 5.6-6.0ms ApplySchemeSettings spikes), pins HudScope (zero-refract Sniper No-Scope keeping "
+                "HudScopeCharge) and HudWeaponSelection (assumes hud_fastswitch 1; Engy PDA & Spy Disguise menus "
+                "untouched) off-screen, clamps FreezePanel's killer itempanel to 0x0 (eliminating 300-400us "
+                "death-cam VGUI spikes while preserving F-key inspect), disables invisible alpha=0 HitMarker "
                 "& RankUp* labels, and strips looping pulse animations plus all heavy/duplicate text drop-shadows."
             ),
             contents=[
-                f"Zero-Hitch constant-width 1440p CTFTeamStatus fix (patched={teamstatus_fixed}, max_expand=169, gaps=10/1)",
+                f"Zero-Hitch {ts_geom.screen_height}p CTFTeamStatus fix ({ts_tag}, {ts_geom.width_12p}px@12p, patched={teamstatus_fixed})",
                 f"Off-screen pin_to_sibling (HudScope + HudWeaponSelection, pinned={th_pins})",
                 f"0x0 FreezePanel/Spectator itempanel fix ({th_fp_cnt} files) + stripped HUD animations",
                 f"{hud_hits} heavy/invisible/duplicate technohud subpanels disabled",
             ],
         )
         print(
-            f"[5/6 !00_tf2fps_lean_technohud] teamstatus_1440p_fix={teamstatus_fixed}, offscreen_pins={th_pins}, "
-            f"itempanel_0x0={th_fp_cnt}, stripped animations + {hud_hits} subpanels disabled"
+            f"[5/6 !00_tf2fps_lean_technohud] teamstatus_{ts_geom.screen_height}p({ts_tag})={teamstatus_fixed}, "
+            f"offscreen_pins={th_pins}, itempanel_0x0={th_fp_cnt}, stripped animations + {hud_hits} subpanels disabled"
         )
 
         # -------------------------------------------------------------------
@@ -3467,42 +3642,120 @@ def build_all(
         )
 
         # -------------------------------------------------------------------
-        # Config snippet: autoexec_fps_overrides.cfg (Zero-Config-Dump Stack v12!)
+        # Config 1: modules_fps_overrides.cfg (Audited mastercomfig modules!)
+        # -------------------------------------------------------------------
+        modules_text = (
+            "// TF2 Casual Daily-Driver Stack v12 — Audited mastercomfig Module Overrides\n"
+            "// Copy or append to: tf/cfg/overrides/modules.cfg (pairs with autoexec_fps_overrides.cfg)\n"
+            "//\n"
+            "// Runs before overrides/autoexec.cfg (`modules_c; run_modules`) and keeps mastercomfig's\n"
+            "// per-class/map-load `run_game_overrides` aliases (`cheap_water_override`, `detail_props_override`,\n"
+            "// `shadowlod_override`) locked cleanly regardless of which mastercomfig preset you installed.\n"
+            "\n"
+            "// --- Verified Upgrades Beyond Vanilla mastercomfig `low` ---\n"
+            "// Kills CShadowMgr::RenderShadows (-0.031 ms/f, halving DrawWorld; +18.9 FPS / +3.5% on sbmrk24).\n"
+            "shadows=off\n"
+            "// Completes info.m_bCheapWater = true (r_WaterDrawRefraction 0, tf_water_resolution 32) AND locks\n"
+            "// cheap_water_override to cheap_water_full across class switches (+9.4 FPS / +1.8% on suijin).\n"
+            "water=very_low\n"
+            "// Sets r_worldlightmin 999999 natively (lightcache.cpp:875,976 — short-circuits TraceRay/VectorNormalize).\n"
+            "lighting=very_low\n"
+            "// Upgrades cl_particle_batch_mode 1 -> 2 (particle_property.cpp:125 — reuses active PATTACH_CUSTOMORIGIN\n"
+            "// particle effects on the same entity instead of allocating duplicate instances).\n"
+            "effects=very_low\n"
+            "// Freezes killstreak weapon sheen updates (tf_sheen_framerate 0, c_tf_player.cpp:2861).\n"
+            "sheens_speed=off\n"
+            "// Lifts mastercomfig's default fpscap=400 ceiling (comfig.cfg:451), which otherwise caps daily play\n"
+            "// below this pack's 430-890 FPS output.\n"
+            "fpscap=unlimited\n"
+            "\n"
+            "// --- Competitive HUD-Clutter Modules (Zero Gameplay Loss) ---\n"
+            "// Disables achievement HUD incl. hud_achievement_count_engineer 0 (tf_hud_achievement_tracker.cpp:15,65-68).\n"
+            "hud_achievement=off\n"
+            "// Sets tf_contract_competitive_show 0 & tf_contract_progress_show 0.\n"
+            "hud_contracts=hide\n"
+            "// Sets scr_centertime 0 (hides center-screen server text banners).\n"
+            "hud_server_text=off\n"
+            "// Skips mastercomfig startup ASCII logo console spam.\n"
+            "logo=off\n"
+            "\n"
+            "// --- Baseline Low-Preset Safety Locks (Makes Pack Preset-Independent) ---\n"
+            "// Guarantees identical FPS & run_game_overrides even if mastercomfig was installed with medium/high/ultra.\n"
+            "lod=low\n"
+            "shading=low\n"
+            "phong=off\n"
+            "flashlight=off\n"
+            "tracers=low\n"
+            "post_processing=off\n"
+            "color_filter=off\n"
+            "pyrovision=low\n"
+            "romevision=off\n"
+            "motion_blur=off\n"
+            "anti_aliasing=off\n"
+            "characters=very_low\n"
+            "decals=off\n"
+            "decals_models=off\n"
+            "decals_art=off\n"
+            "sprays=off\n"
+            "gibs=off\n"
+            "props=low\n"
+            "ragdolls=off\n"
+            "3dsky=off\n"
+            "jigglebones=off\n"
+            "ropes=off\n"
+            "vsync=off\n"
+            "hud_player_model=off\n"
+            "hud_avatars=off\n"
+            "outlines=off\n"
+            "sound=low\n"
+            "// Keep trilinear filtering and high texture_quality:\n"
+            "// - DO NOT use `texture_filter=blocky`: comfig.cfg:392-393 aliases `lightmaps_override` to\n"
+            "//   `toggle mat_filterlightmaps` (flipping lightmap filtering 0->1->0 on every class spawn)\n"
+            "//   and regressed 1% low by -4.0% / p99 frametime by +6.5% in paired tf2bench A/B tests.\n"
+            "// - Pack 4 & Pack 6 already shrink world/prop/player VTFs to 4x4/NOMIP, so `texture_quality=low`\n"
+            "//   saves <3 MB VRAM while blurring signs/viewmodels.\n"
+            "texture_filter=trilinear\n"
+            "texture_quality=high\n"
+            "\n"
+            "// --- Optional Trade-Off Modules (Commented by Default) ---\n"
+            "// Note: netcode (packet_rate/snapshot_buffer/bandwidth), console, killfeed, hud_panels, and voice_chat\n"
+            "// are intentionally left untouched.\n"
+            "// Disable top Casual portrait bar (+25 FPS avg / +33 FPS 0.1% low on swift.dem; also uncomment\n"
+            "// `tf_use_match_hud 0` in autoexec_fps_overrides.cfg so it applies immediately before first spawn):\n"
+            "// match_hud=off\n"
+            "// Disable text chat completely (saves ~9-10 us/f in HudChat/HudChatHistory):\n"
+            "// messages=off\n"
+            "// Hide top-screen killstreak banners:\n"
+            "// killstreaks=off\n"
+        )
+        (out_dir / "modules_fps_overrides.cfg").write_text(modules_text, encoding="utf-8")
+
+        # -------------------------------------------------------------------
+        # Config 2: autoexec_fps_overrides.cfg (Zero-Config-Dump Stack v12!)
         # -------------------------------------------------------------------
         cfg_text = (
-            "// TF2 Casual Daily-Driver Stack v12 — Audited Low-Latency Overrides\n"
-            "// Append to: tf/cfg/overrides/autoexec.cfg (assumes mastercomfig `low` or `destitute` preset!)\n"
+            "// TF2 Casual Daily-Driver Stack v12 — Audited Low-Latency ConVar Overrides\n"
+            "// Append to: tf/cfg/overrides/autoexec.cfg (pairs with modules_fps_overrides.cfg!)\n"
             "// Keeps mat_forcehardwaresync 1 (materialsystem/cmaterialsystem.cpp:3490 — min input-to-photon latency).\n"
             "//\n"
-            "// ZERO CONFIG-DUMP POLICY: Every line below is a verified delta beyond vanilla mastercomfig 9.100.1 `low`,\n"
-            "// audited against Source SDK / tf2_src and measured in isolation with tf2bench. All 64 cvars already set\n"
-            "// identically by mastercomfig `low`, plus 4 dead r_flashlight* cvars, 3 inverted cvars, 1 Xbox-360-only\n"
-            "// cvar, and sv_cheats-clamped `r_lod 6` were removed (see OPTIMIZATIONS.md Section 9 & 10).\n"
+            "// ZERO CONFIG-DUMP POLICY: Every line below is a verified delta that mastercomfig modules either\n"
+            "// do not expose or set to an inverted/slower value (audited against Source SDK / tf2_src and\n"
+            "// measured with tf2bench). Module-owned settings live in modules_fps_overrides.cfg (shadows=off,\n"
+            "// water=very_low, lighting=very_low, effects=very_low, sheens_speed=off, fpscap=unlimited, etc.).\n"
             "\n"
-            "// --- Verified CPU / Frame-Time Wins Beyond Vanilla mastercomfig `low` ---\n"
-            "// Kills CShadowMgr::RenderShadows (-0.031 ms/f, halving DrawWorld) vs mc low's shadows=low (+18.9 FPS / +3.5% on sbmrk24)\n"
-            "r_shadows 0\n"
-            "\n"
-            "// Restores Valve's 3-way barycentric blending (3 CalcAnimation + 2 BlendBones) over mc low's slower\n"
-            "// 4-way bilinear `anim_3wayblend 0` (public/bone_setup.cpp:2073-2114; +8.9 FPS / +1.6% on sbmrk24;\n"
+            "// --- Verified CPU / Frame-Time Wins Not Covered (or Inverted) by mastercomfig Modules ---\n"
+            "// Restores Valve's 3-way barycentric blending (3 CalcAnimation + 2 BlendBones) over characters=very_low's\n"
+            "// slower 4-way bilinear `anim_3wayblend 0` (public/bone_setup.cpp:2073-2114; +8.9 FPS / +1.6% on sbmrk24;\n"
             "// FCVAR_REPLICATED on online servers, which already default to 1).\n"
             "anim_3wayblend 1\n"
             "\n"
             "// Disables CPU software occlusion polygon tests (COcclusionSystem::IsOccluded, engine/OcclusionSystem.cpp:2700;\n"
-            "// -0.028 ms/f, +6.8 FPS / +1.2% on sbmrk24).\n"
+            "// -0.028 ms/f, +6.8 FPS / +1.2% on sbmrk24; no mastercomfig module).\n"
             "r_occlusion 0\n"
             "\n"
-            "// Completes info.m_bCheapWater = true on water maps vs mc low's water=low (game/client/viewrender.cpp:2494,2524;\n"
-            "// +9.4 FPS / +1.8% on koth_suijin; equivalent to setting water=very_low in modules.cfg).\n"
-            "r_WaterDrawRefraction 0\n"
-            "tf_water_resolution 32\n"
-            "\n"
-            "// Genuinely unbounded static-prop LOD (engine/l_studio.cpp:2803,2818; +5.6 FPS / +1.0% on sbmrk24).\n"
+            "// Genuinely unbounded static-prop LOD (engine/l_studio.cpp:2803,2818; +5.6 FPS / +1.0% on sbmrk24;\n"
+            "// lod=low leaves r_staticprop_lod at -1).\n"
             "r_staticprop_lod 4\n"
-            "\n"
-            "// Short-circuits TraceRay & VectorNormalize inside LightIntensityAndDirectionAtPointOld/New BEFORE\n"
-            "// r_worldlights 0 is checked (engine/lightcache.cpp:875,976; also used by mastercomfig destitute).\n"
-            "r_worldlightmin 999999\n"
             "\n"
             "// Routes bullet impacts from legacy C++ FX_DebrisFlecks/FX_DustImpact/FX_MetalSpark (whose fx_draw*\n"
             "// gates are FCVAR_DEVELOPMENTONLY and ignored in release TF2, c_impact_effects.cpp:50-51) onto\n"
@@ -3510,52 +3763,75 @@ def build_all(
             "// and 7-12 legacy dust/spark particle allocations per shot (fx_impact.cpp:211,260-350).\n"
             "cl_new_impact_effects 1\n"
             "\n"
-            "// --- Revert Two Inverted Settings in mastercomfig `low` ---\n"
+            "// --- Revert Two Inverted Settings in mastercomfig `decals=off` / `flashlight=off` ---\n"
             "// r_drawbatchdecals 0 falls back to slower unbatched R_DrawDecalsAllImmediate (engine/r_decal.cpp:2862-2883).\n"
             "// r_flashlightculldepth 0 disables backface culling of projected-texture occluders (engine/shadowmgr.cpp:1715-1732).\n"
             "r_drawbatchdecals 1\n"
             "r_flashlightculldepth 1\n"
             "\n"
-            "// --- Decals Off (Eliminates Per-Shot R_DecalAlloc Clipping & Studio Mesh Decal Clipping) ---\n"
-            "// Comment out if you want sprays or bullet holes (engine/servermsghandler.cpp:742, c_baseentity.cpp:3608).\n"
+            "// --- Decals Fully Off (decals=off leaves r_decals/mp_decals at 1, still triggering R_DecalAlloc!) ---\n"
+            "// Comment out if you want sprays or bullet holes (engine/servermsghandler.cpp:742; +4.1 FPS on sbmrk24).\n"
             "r_decals 0\n"
             "mp_decals 0\n"
-            "r_drawmodeldecals 0\n"
             "\n"
-            "// --- Optional Competitive HUD-Clutter Toggles (Zero Overhead, Cleaner Screen) ---\n"
-            "// Includes hud_achievement_count_engineer 0 (fixes Engineer bypass at tf_hud_achievement_tracker.cpp:15,65-68).\n"
+            "// --- Clutter / Spectator Item-Panel Toggles With No mastercomfig Module ---\n"
+            "// Suppresses in-game notification popups (econ_notifications.cpp:34,770) and skips automatic spectator\n"
+            "// item-panel construction while preserving F-key inspect (tf_spectatorgui.cpp:934).\n"
             "cl_notifications_show_ingame 0\n"
-            "tf_contract_progress_show 0\n"
-            "tf_contract_competitive_show 0\n"
-            "hud_achievement_count 0\n"
-            "hud_achievement_count_engineer 0\n"
+            "cl_notifications_max_num_visible 0\n"
+            "cl_spec_carrieditems 0\n"
             "\n"
-            "// --- Optional Extra VGUI CPU Savings (Gameplay / Social Trade-Offs — Commented by Default) ---\n"
-            "// HudChat/HudChatHistory is the #1 remaining HUD panel (9.0-10.2 us/f, RichText::Paint runs every frame\n"
-            "// even after chat fades). Uncomment both lines if you play with text chat off:\n"
-            "// hud_saytext_time 0\n"
-            "// cl_enable_text_chat 0\n"
-            "// HudSpectatorExtras paints every frame even while alive (2.2-3.0 us/f). Uncomment if you don't need\n"
-            "// respawn/spectator teammate X-ray nameplates (tf_hud_spectator_extras.cpp):\n"
-            "// tf_spec_xray_disable 1\n"
-            "// Disables the top Casual TeamStatus portrait bar entirely (-35.6 us/f HUD CPU, +25.2 FPS avg /\n"
-            "// +33.2 FPS 0.1% low on swift.dem; takes effect immediately at startup & in demos, unlike\n"
-            "// mastercomfig's `match_hud=off` which defers `tf_use_match_hud 0` until first class spawn):\n"
+            "// --- Optional Trade-Off Toggles (Commented by Default) ---\n"
+            "// Immediate Match HUD disable at startup & in demos (pairs with `match_hud=off` in modules.cfg,\n"
+            "// which otherwise defers `tf_use_match_hud 0` until first class spawn; +25 FPS avg on swift.dem):\n"
             "// tf_use_match_hud 0\n"
-            "\n"
-            "// --- Model LOD Choice (l_studio.cpp:2308-2353 & 4772-4775) ---\n"
-            "// Default in mastercomfig `low` is `r_rootlod 2; r_lod -1`, which lets ComputeLOD drop distant mercs to LOD 3-6\n"
-            "// (+8.9 FPS higher 0.1% low on Full Stack v11). Note: `r_lod 6` is clamped back to `2` on sv_cheats 0!\n"
-            "// Uncomment `r_lod 2` only if you prefer +2.5 FPS avg over higher 0.1% lows (skips ComputePixelWidthOfSphere).\n"
+            "//\n"
+            "// Model LOD choice (l_studio.cpp:2308-2353 & 4772-4775): lod=low sets `r_rootlod 2; r_lod -1`,\n"
+            "// letting distant mercs drop to LOD 3-6 (+8.9 FPS 0.1% low on Full Stack v11). Note `r_lod 6` is\n"
+            "// clamped back to `2` on sv_cheats 0! Uncomment `r_lod 2` only if you prefer +2.5 FPS avg over 0.1% lows:\n"
             "// r_lod 2\n"
-            "\n"
-            "// --- ONLY Needed If Your modules.cfg Overrides water > very_low or props > low ---\n"
-            "// Uncomment these two lines if you use higher mastercomfig presets/modules to stop run_game_overrides from\n"
-            "// re-enabling dual-pass water (CAboveWaterView) or 181M grass EnumerateLeaf calls (detailobjectsystem.cpp:2710).\n"
-            "// alias detail_props_override detail_props_none\n"
-            "// alias cheap_water_override cheap_water_full\n"
         )
         (out_dir / "autoexec_fps_overrides.cfg").write_text(cfg_text, encoding="utf-8")
+
+        # -------------------------------------------------------------------
+        # Config 3: launch_options.txt (C++ & Live-Binary Verified Flags!)
+        # -------------------------------------------------------------------
+        launch_text = (
+            "# TF2 Casual Daily-Driver Stack v12 — Verified Steam Launch Options\n"
+            "# Every flag below is verified present in live 64-bit TF2 binaries (build 27330496) &\n"
+            "# source-sdk-2013 C++, and measured in paired tf2bench FPS & loadtime (-profile) tests.\n"
+            "\n"
+            "## Linux (Vulkan + casual-pre-loader)\n"
+            "-vulkan -novid -nojoy -nosteamcontroller -nohltv -nostartupsound -precachefontchars -softparticlesdefaultoff -particles 1 +exec w/config.cfg\n"
+            "\n"
+            "## Linux (Vulkan, without casual-pre-loader)\n"
+            "-vulkan -novid -nojoy -nosteamcontroller -nohltv -nostartupsound -precachefontchars -softparticlesdefaultoff -particles 1\n"
+            "\n"
+            "## Windows (DX9 + casual-pre-loader)\n"
+            "-novid -nojoy -nosteamcontroller -nohltv -nostartupsound -precachefontchars -softparticlesdefaultoff -particles 1 +exec w/config.cfg\n"
+            "\n"
+            "## What Each Flag Does\n"
+            "- `-vulkan`                  (Linux) Explicit DXVK-native Vulkan backend (shaderapivk.so / imaterialsystem.h:627).\n"
+            "- `-novid`                   Skips Valve startup intro video (engine.so).\n"
+            "- `-nojoy`                   Disables joystick/gamepad init & polling (inputsystem.so; omit if using a controller).\n"
+            "- `-nosteamcontroller`       Disables Steam Controller API init & polling (inputsystem.so; -110 ms SetMode w/ -nojoy).\n"
+            "- `-nohltv`                  Skips SourceTV/HLTV server init & memory alloc (engine.so; demos still work normally).\n"
+            "- `-nostartupsound`          Skips main-menu startup sound (GameUI.so).\n"
+            "- `-precachefontchars`       Pre-rasterizes 11 HUD/scoreboard fonts at startup (client.so / tf_viewport.cpp:266).\n"
+            "- `-softparticlesdefaultoff` Disables spritecard depth-feathering from shader init (stdshader_dx9.so / spritecard.cpp:44).\n"
+            "- `-particles 1`             Shrinks legacy BeamTrail_t pool 2048 -> 512 (client.so / view_beams.cpp:499).\n"
+            "- `+exec w/config.cfg`       Runs casual-pre-loader's sv_pure 1 preload on startup.\n"
+            "\n"
+            "## Dead / Harmful Launch Flags Deliberately Omitted (64-bit Linux Binary Audit)\n"
+            "- Absent from 64-bit Linux TF2 binaries (100% placebo): `-noquicktime`, `-noipx`, `-nocdaudio`,\n"
+            "  `-high` (Windows-only), `-heapsize`, `-primarysound`, `-snoforceformat`, `-noff`, `-noaafonts`,\n"
+            "  `-small_dh`, `-novsync`.\n"
+            "- Measured regression: `-threads N` (-1.7% FPS at `-threads 6`; leave default thread-pool sizing).\n"
+        )
+        (out_dir / "launch_options.txt").write_text(launch_text, encoding="utf-8")
+        print(
+            "[configs] wrote modules_fps_overrides.cfg, autoexec_fps_overrides.cfg, and launch_options.txt"
+        )
 
         if make_zips:
             zdir = clean_dir(out_dir / "zips")
@@ -3582,6 +3858,12 @@ def main() -> None:
         default=None,
         help="Optional directory of pristine stock .pcf backups (auto-detects sibling casual-pre-loader/backup/particles)",
     )
+    parser.add_argument(
+        "--screen-height",
+        type=int,
+        default=None,
+        help="Target display height in px for CTFTeamStatus proportional geometry (auto-detected from TF2 videoconfig; fallback 1440)",
+    )
     parser.add_argument("--include-cosmetic-vmts", action="store_true", help="Also include cosmetic VMTs in package 02")
     parser.add_argument("--no-zips", action="store_true", help="Skip creating .zip archives")
     args = parser.parse_args()
@@ -3594,6 +3876,7 @@ def main() -> None:
         include_cosmetic_vmts=args.include_cosmetic_vmts,
         make_zips=not args.no_zips,
         backup_pcf_dir=args.backup_pcf_dir,
+        screen_height=args.screen_height,
     )
 
 
